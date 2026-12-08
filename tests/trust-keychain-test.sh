@@ -1,0 +1,310 @@
+#!/bin/sh
+# platform: macOS-only -- it writes admin-domain trust settings to this Mac's System keychain
+#   usage: sh tests/trust-keychain-test.sh [PREFIX]
+#          The keychain union on a real Mac (10.9 in the guest, arm64 macOS on the modern runner):
+#          libcrypto's default trust is the default file's certificates plus the keychain's anchors,
+#          and a keychain Deny vetoes every chain, whatever store. PREFIX is the openssl35 tree (the
+#          installed /usr/local/mavergreen/openssl35 in CI; default: the tree build/build.sh merged
+#          under $MAVERICKS_BUILD_ROOT, and a skip (77) when there is none). It needs root through
+#          `sudo -n` and skips (77) without it, never prompting. In a disposable copy of the tree's
+#          bin, lib and etc, with every DYLD_* variable unset and OPENSSL_CONF and SSL_CERT_DIR its
+#          own, the copy's openssl makes a throwaway root, an intermediate and a server certificate,
+#          and serves the last two from a local `openssl s_server`. Trust settings go in the admin
+#          domain with `security add-trusted-cert -d` (scripted user-domain writes wedge
+#          SecurityAgent); on macOS 11 and later, which refuse that without a user, the
+#          com.apple.trust-settings.admin right is set to allow for the run and put back after.
+#          Every `security` write runs as root under a watchdog that is root too, so a macOS that
+#          prompts fails fast instead of hanging; a signal waits for the write in flight to end
+#          (at most the watchdog). On EXIT, INT, TERM and HUP it removes every trust setting and
+#          certificate it added, by the fingerprints it recorded, then checks that none is left and
+#          that the admin domain's settings are as it found them; anything left over is named, with
+#          the command that removes it, and the test exits nonzero. If the right cannot be put
+#          back, its saved definition is kept outside the scratch directory, the command that
+#          restores it is printed, and the test exits nonzero.
+#          It proves, each against a baseline that fails without the keychain:
+#            a TrustAsRoot intermediate anchors without -partial_chain;
+#            a keychain-only root verifies (verify and s_client, SSL_CERT_FILE naming no file);
+#            SSL_CERT_FILE naming another bundle keeps the keychain's anchors;
+#            `verify -CAfile X -no-CApath -no-CAstore` gets no keychain anchors;
+#            a Deny on an intermediate the server sends vetoes (error 28 at depth 1);
+#            a Deny vetoes a root that is also in SSL_CERT_FILE's bundle (error 28 at depth 2);
+#            `verify -CAfile <that root> -no-CApath -no-CAstore` gets the veto too;
+#            and a DANE-EE (3 1 1) match, which needs no anchor at all, is vetoed by a Deny on the
+#            leaf (s_client).
+set -eu
+R="$(cd "$(dirname "$0")/.." && pwd)"
+fail() { echo "FAIL: $1"; exit 1; }
+skip() { echo "trust-keychain-test: skipped: $1"; exit 77; }
+[ "$(uname -s)" = Darwin ] || skip "$(uname -s) has no keychain"
+if [ $# -ge 1 ]; then
+  [ -d "$1" ] || fail "no openssl35 tree at $1"
+  P="$1"
+else
+  [ -n "${MAVERICKS_BUILD_ROOT:-}" ] || skip "no PREFIX, and MAVERICKS_BUILD_ROOT is unset"
+  P="$MAVERICKS_BUILD_ROOT/openssl35/universal/usr/local/mavergreen/openssl35"
+  [ -d "$P" ] || skip "no PREFIX, and no merged tree at $P (run build/build.sh)"
+fi
+P="$(cd "$P" && pwd -P)"
+. "$R/build/msc.sh"
+. "$SHIPYARD/lib/host-arch.sh"
+HA="$(mavergreen_host_arch)" || fail "cannot tell this host's arch"
+ENVSH="$(sh "$SHIPYARD/cc-env.sh" --sh --arch "$HA" "$R/components/clang22")" || fail "cc-env.sh gave no $HA environment to read Mach-O with"
+eval "$ENVSH"
+TREE_ARCHES="$("$LIPO" -archs "$P/bin/openssl")" || fail "$LIPO cannot read $P/bin/openssl"
+TREE_ARCHES="$(echo $TREE_ARCHES)"
+case " $TREE_ARCHES " in *" $HA "*) ;; *) skip "this $HA host executes none of the tree's arches ($TREE_ARCHES)" ;; esac
+# platform: admin-domain trust settings need root; a test never asks for a password.
+sudo -n true 2> /dev/null || skip "it needs root through sudo -n, and sudo -n is refused here"
+
+KC=/Library/Keychains/System.keychain
+T="$(mktemp -d "${TMPDIR:-/tmp}/trust-keychain-test.XXXXXX")"; T="$(cd "$T" && pwd -P)"
+added=""; server=""; authz=""; restored=""; stamp="$(date +%Y%m%d%H%M%S).$$"
+# platform: a `security` write that asks for a user would hang a CI job; give each one this long
+#           (TRUST_KEYCHAIN_WATCHDOG seconds, test-only; default 60).
+WATCHDOG="${TRUST_KEYCHAIN_WATCHDOG:-60}"
+# platform: sudo is setuid root, so this shell may not signal it or the write it runs; the timer
+#           and the kill run as root, in the one sh sudo starts. Its sleep is waited on with the
+#           builtin wait, which a TERM interrupts, so stopping the timer takes the sleep along; a
+#           write that ignores TERM gets KILL 2s later. The write reads the caller's stdin through 3,
+#           since a background command's stdin is otherwise /dev/null.
+WATCH_SH='t=$1; shift; exec 3<&0
+"$@" <&3 & p=$!
+( trap "kill \$s 2> /dev/null; exit 0" TERM; sleep "$t" & s=$!; wait $s
+  kill $p 2> /dev/null; sleep 2 & s=$!; wait $s; kill -9 $p 2> /dev/null ) > /dev/null 2>&1 &
+w=$!; r=0; wait $p || r=$?
+kill $w 2> /dev/null; wait $w 2> /dev/null
+exit $r'
+# platform: the write runs in the foreground, and a shell runs a signal's trap only once its
+#           foreground child has exited, so on_exit never starts while a write is in flight: a TERM
+#           or HUP waits at most $WATCHDOG seconds, and no write can land after restore's check.
+watch() { # security-args...: one `security` write as root, killed after $WATCHDOG s; stdin is $W_IN
+  sudo -n /bin/sh -c "$WATCH_SH" sh "$WATCHDOG" security "$@" < "${W_IN:-/dev/null}"
+}
+# spec: tests/trust-keychain-test.sh usage -- what undoing a leftover by hand needs is kept outside
+#       $T, which on_exit removes.
+keep=""
+keepdir() {
+  if [ -z "$keep" ]; then
+    keep="${HOME:-/var/tmp}/trust-keychain-test-leftover.$stamp"
+    mkdir -p "$keep" 2> /dev/null || { keep="/var/tmp/trust-keychain-test-leftover.$stamp"; mkdir -p "$keep"; }
+  fi
+}
+# platform: dump-trust-settings names each certificate by its common name, not a fingerprint.
+cn_of() { case "$1" in inter) echo "trust-keychain-test intermediate $stamp" ;; *) echo "trust-keychain-test $1 $stamp" ;; esac; }
+# spec: tests/trust-keychain-test.sh usage -- removes what the run added and puts the right back,
+#       then checks; returns 1, having said what is left and how to remove it, if anything is.
+restore() {
+  restored=1
+  bad=0
+  [ -z "$server" ] || kill "$server" 2> /dev/null || :
+  for c in $added; do
+    watch remove-trusted-cert -d "$T/$c.pem" > /dev/null 2>&1 || :
+    watch delete-certificate -Z "$(cat "$T/$c.sha1")" "$KC" > /dev/null 2>&1 || :
+  done
+  if [ -n "$added" ]; then
+    security dump-trust-settings -d > "$T/ts-after" 2>&1 || :
+    security find-certificate -a -Z "$KC" > "$T/kc-after" 2> /dev/null \
+      || { echo "LEFT OVER?: cannot list $KC to check for: $added"; bad=1; }
+    for c in $added; do
+      if grep -qF "$(cn_of "$c")" "$T/ts-after"; then
+        keepdir; cp "$T/$c.pem" "$keep/$c.pem" 2> /dev/null || :
+        echo "LEFT OVER: an admin-domain trust setting for $c ($(cn_of "$c")); remove it with:"
+        echo "           sudo security remove-trusted-cert -d $keep/$c.pem"
+        bad=1
+      fi
+      if grep -qi "SHA-1 hash: $(cat "$T/$c.sha1")" "$T/kc-after"; then
+        echo "LEFT OVER: $c is still in $KC; remove it with:"
+        echo "           sudo security delete-certificate -Z $(cat "$T/$c.sha1") $KC"
+        bad=1
+      fi
+    done
+    if [ "$bad" -eq 0 ] && ! cmp -s "$T/ts-before" "$T/ts-after"; then
+      echo "LEFT OVER: the admin domain's trust settings differ from before the run:"
+      diff "$T/ts-before" "$T/ts-after" || :
+      bad=1
+    fi
+  fi
+  if [ -n "$authz" ]; then
+    W_IN="$T/authz.plist"
+    if watch authorizationdb write com.apple.trust-settings.admin > /dev/null 2>&1; then
+      W_IN=""; authz=""
+    else
+      W_IN=""
+      keepdir; cp "$T/authz.plist" "$keep/authz.plist" || echo "           (and it could not be saved to $keep)"
+      echo "LEFT OVER: com.apple.trust-settings.admin is still 'allow', so any process can change admin"
+      echo "           trust settings. Its saved definition is $keep/authz.plist; put it back with:"
+      echo "           sudo security authorizationdb write com.apple.trust-settings.admin < $keep/authz.plist"
+      bad=1
+    fi
+  fi
+  return "$bad"
+}
+on_exit() {
+  rc=$?
+  set +e
+  trap '' INT TERM HUP
+  # platform: a signal's trap runs inside whatever redirection the interrupted command had (a
+  #           write's output goes to $T/log), so the report goes back to the run's own stdout and
+  #           stderr, kept on 3 and 4.
+  exec 1>&3 2>&4
+  if [ -z "$restored" ]; then restore || { echo "trust-keychain-test: FAIL: the run left the keychain changed (see above)"; [ "$rc" -ne 0 ] || rc=1; }; fi
+  rm -rf "$T"
+  exit "$rc"
+}
+exec 3>&1 4>&2
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+for v in $(env | sed -n 's/^\(DYLD_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+C="$T/openssl35"
+mkdir -p "$C" "$T/nocerts" || fail "cannot create $C"
+for d in bin lib etc; do cp -R "$P/$d" "$C/$d" || fail "cannot copy $P/$d"; done
+rm -f "$C/etc/ssl/cert.pem"
+OPENSSL_CONF="$C/etc/ssl/openssl.cnf"; SSL_CERT_DIR="$T/nocerts"
+export OPENSSL_CONF SSL_CERT_DIR
+O="$C/bin/openssl"
+
+cat > "$T/req.cnf" << 'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = openssl35 trust-keychain-test
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+mk() { # name subject extensions [issuer]
+  if [ $# -ge 4 ]; then set -- "$1" "$2" "$3" -CA "$T/$4.pem" -CAkey "$T/$4.key"; fi
+  n="$1" s="$2" x="$3"; shift 3
+  "$O" req -config "$T/req.cnf" -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj "$s" -extensions "$x" "$@" -keyout "$T/$n.key" -out "$T/$n.pem" > "$T/log" 2>&1 \
+    || fail "the copy's openssl cannot make the $n certificate: $(cat "$T/log")"
+  "$O" x509 -in "$T/$n.pem" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' > "$T/$n.sha1" \
+    || fail "cannot fingerprint $n"
+}
+mk root "/CN=openssl35 trust-keychain-test root $stamp" ca
+mk inter "/CN=openssl35 trust-keychain-test intermediate $stamp" ca root
+mk leaf "/CN=openssl35 trust-keychain-test leaf $stamp" leaf inter
+mk other "/CN=openssl35 trust-keychain-test other root $stamp" ca
+
+# spec: tests/trust-keychain-test.sh usage -- fingerprints first: nothing this run adds may already
+#       be in the System keychain, so its cleanup never touches a setting it found.
+security find-certificate -a -Z "$KC" > "$T/kc-before" 2> /dev/null || fail "cannot list $KC"
+for c in root inter leaf; do
+  if grep -qi "SHA-1 hash: $(cat "$T/$c.sha1")" "$T/kc-before"; then fail "$c is already in $KC"; fi
+done
+security dump-trust-settings -d > "$T/ts-before" 2>&1 || :
+
+if [ "$(uname -r | cut -d. -f1)" -ge 20 ]; then
+  # platform: macOS 11 and later refuse admin trust settings without a user at the screen, even as
+  #           root, unless this right allows them; it is put back on EXIT.
+  security authorizationdb read com.apple.trust-settings.admin > "$T/authz.plist" 2> /dev/null \
+    || fail "cannot read the com.apple.trust-settings.admin right"
+  authz=1
+  watch authorizationdb write com.apple.trust-settings.admin allow > /dev/null 2>&1 \
+    || fail "cannot allow com.apple.trust-settings.admin for the run (refused, or no answer in ${WATCHDOG}s)"
+fi
+trust() { # result cert
+  case " $added " in *" $2 "*) ;; *) added="$added $2" ;; esac
+  watch add-trusted-cert -d -r "$1" -k "$KC" "$T/$2.pem" > "$T/log" 2>&1 \
+    || fail "security add-trusted-cert -d -r $1 $2 (refused, or no answer in ${WATCHDOG}s): $(cat "$T/log")"
+}
+untrust() {
+  watch remove-trusted-cert -d "$T/$1.pem" > "$T/log" 2>&1 \
+    || fail "security remove-trusted-cert -d $1 (refused, or no answer in ${WATCHDOG}s): $(cat "$T/log")"
+}
+
+cat "$T/leaf.pem" "$T/inter.pem" > "$T/served.pem"
+"$O" s_server -accept 127.0.0.1:0 -cert "$T/leaf.pem" -key "$T/leaf.key" -cert_chain "$T/inter.pem" \
+  -www > "$T/server.log" 2>&1 < /dev/null &
+server=$!
+port=""; i=0
+while [ -z "$port" ] && [ "$i" -lt 30 ]; do
+  port="$(sed -n 's/^ACCEPT .*:\([0-9][0-9]*\)$/\1/p' "$T/server.log" | head -n 1)"
+  [ -n "$port" ] || { kill -0 "$server" 2> /dev/null || fail "s_server died: $(cat "$T/server.log")"; sleep 1; i=$((i + 1)); }
+done
+[ -n "$port" ] || fail "s_server named no port: $(cat "$T/server.log")"
+
+vfy() { "$O" verify -untrusted "$T/inter.pem" "$@" "$T/leaf.pem" > "$T/out" 2>&1; }
+cli() {
+  "$O" s_client -connect "127.0.0.1:$port" -servername localhost -verify_hostname localhost \
+    -verify_return_error "$@" < /dev/null > "$T/out" 2>&1
+}
+ok() { echo "ok: $1"; }
+want_ok() { # what
+  grep -q 'leaf.pem: OK$\|Verify return code: 0 (ok)' "$T/out" || fail "$1: $(cat "$T/out")"
+  ok "$1"
+}
+want_err() { # what pattern
+  grep -q "$2" "$T/out" || fail "$1, but not with '$2': $(cat "$T/out")"
+  ok "$1: $(grep "$2" "$T/out" | head -n 1)"
+}
+
+export SSL_CERT_FILE="$T/ca-certs-absent.pem"
+if vfy; then fail "with no bundle and nothing in the keychain, the chain verified: $(cat "$T/out")"; fi
+want_err "baseline: nothing in the keychain, no bundle: verify fails" '^error 20 at 1 depth'
+
+trust trustAsRoot inter
+"$O" verify "$T/leaf.pem" > "$T/out" 2>&1 || fail "a TrustAsRoot intermediate did not anchor the leaf without -partial_chain: $(cat "$T/out")"
+want_ok "a TrustAsRoot intermediate anchors without -partial_chain"
+untrust inter
+
+trust trustRoot root
+vfy || fail "a keychain-only root did not verify: $(cat "$T/out")"
+want_ok "a keychain-only root verifies (openssl verify, SSL_CERT_FILE names no file)"
+cli || fail "s_client did not verify against a keychain-only root: $(cat "$T/out")"
+want_ok "a keychain-only root verifies (s_client)"
+SSL_CERT_FILE="$T/other.pem" vfy || fail "SSL_CERT_FILE naming another bundle dropped the keychain's anchors: $(cat "$T/out")"
+want_ok "SSL_CERT_FILE naming another bundle keeps the keychain's anchors"
+if vfy -CAfile "$T/other.pem" -no-CApath -no-CAstore; then
+  fail "verify -CAfile <another root> -no-CApath -no-CAstore used the keychain's anchors: $(cat "$T/out")"
+fi
+want_err "verify -CAfile X -no-CApath -no-CAstore gets no keychain anchors" '^error 20 at 1 depth'
+
+export SSL_CERT_FILE="$T/root.pem"
+cli || fail "baseline: s_client with the root in SSL_CERT_FILE did not verify: $(cat "$T/out")"
+trust deny inter
+if cli; then fail "s_client verified through an intermediate the keychain denies: $(cat "$T/out")"; fi
+want_err "a Deny on the intermediate the server sends vetoes (s_client)" 'verify error:num=28:'
+if vfy; then fail "verify passed an intermediate the keychain denies: $(cat "$T/out")"; fi
+want_err "a Deny on the intermediate vetoes (verify)" '^error 28 at 1 depth'
+untrust inter
+
+vfy || fail "baseline: the root in SSL_CERT_FILE did not verify: $(cat "$T/out")"
+trust deny root
+if vfy; then fail "a root the keychain denies verified from SSL_CERT_FILE's bundle: $(cat "$T/out")"; fi
+want_err "a Deny vetoes a root that is also in SSL_CERT_FILE's bundle" '^error 28 at 2 depth'
+if vfy -CAfile "$T/root.pem" -no-CApath -no-CAstore; then
+  fail "verify -CAfile <denied root> -no-CApath -no-CAstore escaped the veto: $(cat "$T/out")"
+fi
+want_err "verify -CAfile X -no-CApath -no-CAstore still gets the veto" '^error 28 at 2 depth'
+
+# spec: INGREDIENTS.md "Patches to OpenSSL" -- a DANE-EE leaf match skips chain building and still
+#       gets the veto. SSL_CERT_FILE names no file and the keychain anchors none of this chain, so
+#       only the TLSA record can verify it.
+untrust root
+export SSL_CERT_FILE="$T/ca-certs-absent.pem"
+spki="$("$O" x509 -in "$T/leaf.pem" -noout -pubkey | "$O" pkey -pubin -outform DER | "$O" dgst -sha256 -hex | sed 's/^.*= *//')"
+[ -n "$spki" ] || fail "cannot hash the leaf's public key"
+dane() { cli -dane_tlsa_domain localhost -dane_tlsa_rrdata "3 1 1 $spki"; }
+dane || fail "baseline: s_client with a DANE-EE record for the leaf did not verify: $(cat "$T/out")"
+want_ok "baseline: a DANE-EE (3 1 1) record verifies the leaf with no anchor"
+trust deny leaf
+if dane; then fail "a DANE-EE match passed a leaf the keychain denies: $(cat "$T/out")"; fi
+want_err "a Deny on the leaf vetoes a DANE-EE match (s_client)" 'verify error:num=28:'
+
+restore || fail "the run left the keychain changed (see above)"
+ok "every trust setting and certificate it added is gone"
+echo "trust-keychain-test: ok ($HA, against $P)"

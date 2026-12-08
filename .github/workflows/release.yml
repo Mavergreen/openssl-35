@@ -219,6 +219,7 @@ jobs:
         with:
           image-key: ${{ secrets.MAVERICKS_VM_KEY }}
           envs: OPENSSL35_VERSION SHIPYARD_SCRIPTS MAVERICKS_BUILD_ROOT
+          cpu: '4'
           mem: '8192'
           copyback: false
           sync-time: true
@@ -239,10 +240,15 @@ jobs:
             sh "$SHIPYARD_SCRIPTS/fetch_sdk.sh" --arch x86_64
             mkdir -p "$MAVERICKS_BUILD_ROOT"
             tar -xzf .ci/build-x86_64.tar.gz -C "$MAVERICKS_BUILD_ROOT"
-            /usr/local/mavergreen/bin/make -C "$MAVERICKS_BUILD_ROOT/openssl35/x86_64" test HARNESS_JOBS=2
+            # platform: the guest has no Command Line Tools, so its nm, otool, lipo and strings are
+            #           stubs that fail; anything upstream's tests reach for gets clang22's instead.
+            I=/usr/local/mavergreen/clang22/bin
+            export NM="$I/llvm-nm" OTOOL="$I/llvm-otool" LIPO="$I/llvm-lipo" STRINGS="$I/llvm-strings"
+            /usr/local/mavergreen/bin/make -C "$MAVERICKS_BUILD_ROOT/openssl35/x86_64" test HARNESS_JOBS=4
             sudo installer -pkg "dist/openssl35-$OPENSSL35_VERSION.pkg" -target /
             sh tests/smoke-mavericks.sh "$OPENSSL35_VERSION"
             sh tests/default-trust-test.sh /usr/local/mavergreen/openssl35
+            sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
             sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
 
   modern-smoke:
@@ -290,6 +296,8 @@ jobs:
         run: sh tests/smoke-mavericks.sh "$V"
       - name: A consumer links the installed tree and runs
         run: sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
+      - name: The keychain union and its Deny veto, through the installed tree
+        run: sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
 
   scan:
     needs: [ver, build]

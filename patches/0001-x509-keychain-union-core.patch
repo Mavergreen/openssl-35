@@ -1,0 +1,304 @@
+--- a/crypto/x509/keychain_union_core.h
++++ b/crypto/x509/keychain_union_core.h
+@@ -0,0 +1,69 @@
++/*
++ * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
++ * Apache License 2.0. Its semantics are ported from golang-port's
++ * overlay/src/crypto/x509/root_keychainunion.go, which adapts Go 1.17's crypto/x509
++ * (Copyright 2020 The Go Authors; BSD-style license,
++ * https://github.com/golang/go/blob/go1.17.13/LICENSE).
++ *
++ * The keychain union's platform-independent core. Its input is the certificates the macOS
++ * keychain holds trust settings for, each with its domain and that domain's own result for the
++ * SSL policy; its output is the anchors to add to a default store and the deny set, the SHA-256
++ * of every denied certificate. It calls no Apple or OpenSSL function, so it builds and is
++ * unit-tested anywhere (openssl-35's tests/trust-core-test.sh).
++ */
++
++#ifndef OSSL_CRYPTO_X509_KEYCHAIN_UNION_CORE_H
++#define OSSL_CRYPTO_X509_KEYCHAIN_UNION_CORE_H
++
++#include <stddef.h>
++
++/* The trust domains, in Keychain Access's order of precedence. */
++#define OSSL_KCU_DOMAIN_USER 0
++#define OSSL_KCU_DOMAIN_ADMIN 1
++#define OSSL_KCU_DOMAIN_SYSTEM 2
++
++/* Apple's kSecTrustSettingsResult values. */
++#define OSSL_KCU_INVALID 0
++#define OSSL_KCU_TRUST_ROOT 1
++#define OSSL_KCU_TRUST_AS_ROOT 2
++#define OSSL_KCU_DENY 3
++#define OSSL_KCU_UNSPECIFIED 4
++
++#define OSSL_KCU_DIGEST_LEN 32
++
++typedef struct {
++    const unsigned char *der;
++    size_t der_len;
++    int domain; /* OSSL_KCU_DOMAIN_* */
++    int result; /* this domain's own result for the SSL policy, OSSL_KCU_* */
++} OSSL_KCU_ENTRY;
++
++typedef struct {
++    size_t entry; /* index of one entry holding the certificate */
++    int as_root; /* 1 for a TrustAsRoot anchor, which is not self-signed */
++} OSSL_KCU_ANCHOR;
++
++typedef struct {
++    OSSL_KCU_ANCHOR *anchors;
++    size_t n_anchors;
++    unsigned char *deny; /* n_deny digests of OSSL_KCU_DIGEST_LEN bytes, sorted, distinct */
++    size_t n_deny;
++} OSSL_KCU_TRUST;
++
++/* Writes the SHA-256 of data to md; returns 1, or 0 on failure. */
++typedef int ossl_kcu_sha256_fn(const unsigned char *data, size_t len,
++    unsigned char md[OSSL_KCU_DIGEST_LEN]);
++
++/*
++ * Resolves entries into *out, which the caller zeroes first and frees with
++ * ossl_kcu_trust_free. Returns 1, or 0 on an allocation or digest failure (out is then empty).
++ */
++int ossl_kcu_resolve(const OSSL_KCU_ENTRY *entries, size_t n, ossl_kcu_sha256_fn *sha256,
++    OSSL_KCU_TRUST *out);
++/* 1 if md is in the deny set. */
++int ossl_kcu_denied(const OSSL_KCU_TRUST *t, const unsigned char md[OSSL_KCU_DIGEST_LEN]);
++void ossl_kcu_trust_free(OSSL_KCU_TRUST *t);
++/* 1 if the certificate's issuer and subject are the same bytes, 0 if not, -1 if unreadable. */
++int ossl_kcu_self_issued(const unsigned char *der, size_t len);
++
++#endif
+--- a/crypto/x509/keychain_union_core.c
++++ b/crypto/x509/keychain_union_core.c
+@@ -0,0 +1,229 @@
++/*
++ * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
++ * Apache License 2.0. Its semantics are ported from golang-port's
++ * overlay/src/crypto/x509/root_keychainunion.go (buildKeychainUnionPool), which adapts Go 1.17's
++ * crypto/x509/root_darwin.go loadSystemRoots (Copyright 2020 The Go Authors; BSD-style license,
++ * https://github.com/golang/go/blob/go1.17.13/LICENSE). See keychain_union_core.h.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include "keychain_union_core.h"
++
++/*
++ * Reads one DER TLV at *p (before end): its whole encoding is [*p, *next), its contents
++ * [*val, *next). Definite lengths of up to four bytes; returns 1, or 0 if it does not fit.
++ */
++static int kcu_tlv(const unsigned char *p, const unsigned char *end, int *tag,
++    const unsigned char **val, const unsigned char **next)
++{
++    size_t len, i, nlen;
++
++    if (end - p < 2)
++        return 0;
++    *tag = p[0];
++    if ((p[0] & 0x1f) == 0x1f) /* high tag numbers appear nowhere this reads */
++        return 0;
++    p++;
++    if (*p < 0x80) {
++        len = *p++;
++    } else {
++        nlen = *p++ & 0x7f;
++        if (nlen == 0 || nlen > 4 || (size_t)(end - p) < nlen)
++            return 0;
++        for (len = 0, i = 0; i < nlen; i++)
++            len = (len << 8) | *p++;
++    }
++    if ((size_t)(end - p) < len)
++        return 0;
++    *val = p;
++    *next = p + len;
++    return 1;
++}
++
++int ossl_kcu_self_issued(const unsigned char *der, size_t der_len)
++{
++    const unsigned char *p = der, *end = der + der_len, *val, *next;
++    const unsigned char *issuer, *issuer_end;
++    int tag;
++
++    /* Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { ... } ... } */
++    if (!kcu_tlv(p, end, &tag, &val, &next) || tag != 0x30)
++        return -1;
++    end = next;
++    if (!kcu_tlv(val, end, &tag, &val, &next) || tag != 0x30)
++        return -1;
++    end = next;
++    p = val;
++    /* [0] EXPLICIT version OPTIONAL */
++    if (!kcu_tlv(p, end, &tag, &val, &next))
++        return -1;
++    if (tag == 0xa0) {
++        p = next;
++        if (!kcu_tlv(p, end, &tag, &val, &next))
++            return -1;
++    }
++    /* serialNumber, then signature */
++    if (tag != 0x02)
++        return -1;
++    p = next;
++    if (!kcu_tlv(p, end, &tag, &val, &next) || tag != 0x30)
++        return -1;
++    p = next;
++    /* issuer, validity, subject: compared as raw bytes, as Go compares RawIssuer and RawSubject */
++    if (!kcu_tlv(p, end, &tag, &val, &next) || tag != 0x30)
++        return -1;
++    issuer = p;
++    issuer_end = next;
++    p = next;
++    if (!kcu_tlv(p, end, &tag, &val, &next) || tag != 0x30)
++        return -1;
++    p = next;
++    if (!kcu_tlv(p, end, &tag, &val, &next) || tag != 0x30)
++        return -1;
++    return (size_t)(next - p) == (size_t)(issuer_end - issuer)
++        && memcmp(p, issuer, (size_t)(next - p)) == 0;
++}
++
++static int kcu_cmp_entry(const void *a, const void *b)
++{
++    const OSSL_KCU_ENTRY *x = *(const OSSL_KCU_ENTRY *const *)a;
++    const OSSL_KCU_ENTRY *y = *(const OSSL_KCU_ENTRY *const *)b;
++    int c;
++
++    if (x->der_len != y->der_len)
++        return x->der_len < y->der_len ? -1 : 1;
++    c = memcmp(x->der, y->der, x->der_len);
++    if (c != 0)
++        return c;
++    if (x->domain != y->domain)
++        return x->domain < y->domain ? -1 : 1;
++    return x < y ? -1 : x > y;
++}
++
++static int kcu_cmp_digest(const void *a, const void *b)
++{
++    return memcmp(a, b, OSSL_KCU_DIGEST_LEN);
++}
++
++static int kcu_definitive(int result)
++{
++    return result == OSSL_KCU_TRUST_ROOT || result == OSSL_KCU_TRUST_AS_ROOT
++        || result == OSSL_KCU_DENY;
++}
++
++/* As Go 1.17: TrustRoot anchors only a self-signed certificate, TrustAsRoot only one that is not. */
++static int kcu_anchors(int result, int self_issued)
++{
++    return (result == OSSL_KCU_TRUST_ROOT && self_issued == 1)
++        || (result == OSSL_KCU_TRUST_AS_ROOT && self_issued == 0);
++}
++
++/*
++ * Each distinct certificate is resolved once, over all its entries:
++ *   - its user-and-admin result is the user domain's result when that is definitive (TrustRoot,
++ *     TrustAsRoot or Deny), else the admin domain's: Keychain Access's precedence, with a user
++ *     setting that gives no SSL result falling through to the admin's (golang-port's deviation
++ *     from Go 1.17, golang.org/issue/38888);
++ *   - a system-domain entry stands on its own, as Go 1.17 took every system certificate as
++ *     TrustRoot (the darwin enumeration gives it that result);
++ *   - a Deny from either beats any trust and enters the deny set; a Deny needs no parse, only
++ *     the digest, so an entry this cannot read is still denied (Go skipped it);
++ *   - otherwise it is an anchor if the user-and-admin result or a system entry anchors it.
++ * Unspecified and Invalid results anchor nothing and deny nothing.
++ */
++int ossl_kcu_resolve(const OSSL_KCU_ENTRY *entries, size_t n, ossl_kcu_sha256_fn *sha256,
++    OSSL_KCU_TRUST *out)
++{
++    const OSSL_KCU_ENTRY **sorted = NULL;
++    size_t i, j, k;
++
++    memset(out, 0, sizeof(*out));
++    if (n == 0)
++        return 1;
++    sorted = malloc(n * sizeof(*sorted));
++    out->anchors = malloc(n * sizeof(*out->anchors));
++    out->deny = malloc(n * OSSL_KCU_DIGEST_LEN);
++    if (sorted == NULL || out->anchors == NULL || out->deny == NULL)
++        goto err;
++    for (i = 0; i < n; i++)
++        sorted[i] = &entries[i];
++    qsort(sorted, n, sizeof(*sorted), kcu_cmp_entry);
++
++    for (i = 0; i < n; i = j) {
++        int user = OSSL_KCU_UNSPECIFIED, admin = OSSL_KCU_UNSPECIFIED, eff;
++        int sys_deny = 0, sys_trust = 0, ss;
++
++        for (j = i; j < n && sorted[j]->der_len == sorted[i]->der_len
++             && memcmp(sorted[j]->der, sorted[i]->der, sorted[i]->der_len) == 0;
++             j++)
++            ;
++        ss = ossl_kcu_self_issued(sorted[i]->der, sorted[i]->der_len);
++        for (k = i; k < j; k++) {
++            int r = sorted[k]->result;
++
++            switch (sorted[k]->domain) {
++            case OSSL_KCU_DOMAIN_USER:
++                if (kcu_definitive(r) && !kcu_definitive(user))
++                    user = r;
++                break;
++            case OSSL_KCU_DOMAIN_ADMIN:
++                if (kcu_definitive(r) && !kcu_definitive(admin))
++                    admin = r;
++                break;
++            case OSSL_KCU_DOMAIN_SYSTEM:
++                if (r == OSSL_KCU_DENY)
++                    sys_deny = 1;
++                else if (kcu_anchors(r, ss))
++                    sys_trust = 1;
++                break;
++            }
++        }
++        eff = kcu_definitive(user) ? user : admin;
++        if (eff == OSSL_KCU_DENY || sys_deny) {
++            if (!sha256(sorted[i]->der, sorted[i]->der_len,
++                    out->deny + out->n_deny * OSSL_KCU_DIGEST_LEN))
++                goto err;
++            out->n_deny++;
++        } else if (kcu_anchors(eff, ss) || sys_trust) {
++            out->anchors[out->n_anchors].entry = (size_t)(sorted[i] - entries);
++            out->anchors[out->n_anchors].as_root = ss == 0;
++            out->n_anchors++;
++        }
++    }
++    free(sorted);
++    sorted = NULL;
++
++    /* Sorted for the lookup, and folded should two certificates share a digest. */
++    qsort(out->deny, out->n_deny, OSSL_KCU_DIGEST_LEN, kcu_cmp_digest);
++    for (i = 0, j = 0; i < out->n_deny; i++) {
++        if (j > 0 && memcmp(out->deny + (j - 1) * OSSL_KCU_DIGEST_LEN,
++                         out->deny + i * OSSL_KCU_DIGEST_LEN, OSSL_KCU_DIGEST_LEN)
++                == 0)
++            continue;
++        if (j != i)
++            memmove(out->deny + j * OSSL_KCU_DIGEST_LEN, out->deny + i * OSSL_KCU_DIGEST_LEN,
++                OSSL_KCU_DIGEST_LEN);
++        j++;
++    }
++    out->n_deny = j;
++    return 1;
++
++err:
++    free(sorted);
++    ossl_kcu_trust_free(out);
++    return 0;
++}
++
++int ossl_kcu_denied(const OSSL_KCU_TRUST *t, const unsigned char md[OSSL_KCU_DIGEST_LEN])
++{
++    return t->n_deny > 0
++        && bsearch(md, t->deny, t->n_deny, OSSL_KCU_DIGEST_LEN, kcu_cmp_digest) != NULL;
++}
++
++void ossl_kcu_trust_free(OSSL_KCU_TRUST *t)
++{
++    free(t->anchors);
++    free(t->deny);
++    memset(t, 0, sizeof(*t));
++}

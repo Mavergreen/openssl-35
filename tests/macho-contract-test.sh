@@ -11,10 +11,13 @@
 #          bin/openssl loads both through @rpath and its one rpath is @executable_path/../lib; the
 #          legacy provider loads libcrypto through @rpath, and each provider or engine module that does
 #          (a linker may drop an unused libcrypto, as x86_64's does for capi) has the one rpath
-#          @loader_path/..; nothing else is loaded but /usr/lib and /System. Each slice records
+#          @loader_path/..; libcrypto, and nothing else, loads Security and CoreFoundation, the two
+#          frameworks the keychain union calls; nothing else is loaded but /usr/lib. Each slice records
 #          shipyard_sdk_floor's minos and its pinned SDK (sdk-pins.sh); every arm64 slice it holds carries an
 #          intact ad-hoc signature (macho-pure-go.py). No load, rpath, Mach-O string or other file
-#          names $MAVERICKS_BUILD_ROOT or the SDK cache. Skips (77) when MAVERICKS_BUILD_ROOT is unset
+#          names $MAVERICKS_BUILD_ROOT or the SDK cache, and no Mach-O string names a /usr/local path
+#          but the compiled-in etc/ssl, lib/engines-3 and lib/ossl-modules under the prefix, or a path
+#          beneath them. Skips (77) when MAVERICKS_BUILD_ROOT is unset
 #          or the merged tree is absent.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
@@ -41,6 +44,10 @@ BUILT="$(build_arches "$MODE")" || fail "$STAMP names no known mode: '$MODE'"
   || fail "$STAMP says arches '$(awk '$1 == "arches"' "$STAMP")', but mode $MODE builds '$(printf '%s\n' $BUILT | xargs)'"
 want_archs="$(printf '%s\n' $BUILT | sort | xargs)"
 
+# spec: INGREDIENTS.md "Patches to OpenSSL" -- libcrypto reads the keychain through these two,
+#       and no other image may load them.
+SECURITY=/System/Library/Frameworks/Security.framework/Versions/A/Security
+COREFOUNDATION=/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
 bad=0
 complain() { echo "FAIL: $1"; bad=1; }
 find "$P" -type f > "$T/files" || fail "cannot list $P"
@@ -87,7 +94,8 @@ while IFS= read -r f; do
     [ "$rpaths" = "$want_here" ] || complain "$rel ($a) has rpaths '$rpaths', want '$want_here'"
     while IFS= read -r l; do
       case "$rel:$l" in
-        *:/usr/lib/*|*:/System/*) ;;
+        *:/usr/lib/*) ;;
+        lib/libcrypto.3.dylib:"$SECURITY"|lib/libcrypto.3.dylib:"$COREFOUNDATION") ;;
         lib/libcrypto.3.dylib:*) complain "$rel ($a) loads $l" ;;
         *:@rpath/libcrypto.3.dylib) ;;
         bin/*:@rpath/libssl.3.dylib) ;;
@@ -96,6 +104,8 @@ while IFS= read -r f; do
       case "$l" in *"$MAVERICKS_BUILD_ROOT"*) complain "$rel ($a) loads from the build root: $l" ;; esac
     done < "$T/loads"
     case "$rel" in
+      lib/libcrypto.3.dylib)
+        for l in "$SECURITY" "$COREFOUNDATION"; do grep -qxF "$l" "$T/loads" || complain "$rel ($a) does not load $l"; done ;;
       bin/*) for n in libssl libcrypto; do grep -qx "@rpath/$n.3.dylib" "$T/loads" || complain "$rel ($a) does not load @rpath/$n.3.dylib"; done ;;
       lib/libssl.3.dylib|lib/ossl-modules/legacy.dylib)
         grep -qx '@rpath/libcrypto.3.dylib' "$T/loads" || complain "$rel ($a) does not load @rpath/libcrypto.3.dylib" ;;
@@ -111,6 +121,13 @@ while IFS= read -r f; do
   done < "$T/slices"
   "$STRINGS" -a "$f" > "$T/strings" || fail "$STRINGS $rel"
   if grep -qF "$MAVERICKS_BUILD_ROOT" "$T/strings"; then complain "$rel has a string naming $MAVERICKS_BUILD_ROOT"; fi
+  # spec: no /usr/local path beyond the declared ones -- OPENSSLDIR, ENGINESDIR and MODULESDIR are
+  #       compiled in; any other (a pkgsrc or Homebrew path, a stray *DIR) would be read at run time.
+  { grep -o '/usr/local[^"[:space:]\\]*' "$T/strings" || :; } | LC_ALL=C sort -u | awk -v p="/$PFX" '
+    { for (i = 1; i <= 3; i++) { d = p "/" (i == 1 ? "etc/ssl" : i == 2 ? "lib/engines-3" : "lib/ossl-modules")
+        if ($0 == d || index($0, d "/") == 1) next }
+      print }' > "$T/usrlocal"
+  while IFS= read -r u; do complain "$rel names $u, outside the declared /$PFX/{etc/ssl,lib/engines-3,lib/ossl-modules}"; done < "$T/usrlocal"
   case " $got " in
     *" arm64 "*)
       python3 "$SHIPYARD/macho-pure-go.py" "$f" > "$T/sig" || fail "macho-pure-go.py $rel"

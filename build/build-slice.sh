@@ -14,6 +14,10 @@
 #          (crypto/buildinf.h) is regenerated with $CC, $SDKROOT, $CLANG22 and $MAVERICKS_BUILD_ROOT
 #          in place of their values; a path that survives, or a make that regenerates the file,
 #          fails the build.
+#          The extracted source gets every patches/*.patch, through shipyard's apply_patches.sh,
+#          before Configure; libcrypto links Security and CoreFoundation for the keychain union those
+#          patches add (LDLIBS), and every image is linked -dead_strip_dylibs so that only libcrypto,
+#          the one that calls them, loads them.
 #          Static archives are not installed. Build output goes to stderr. Exit 2 on a usage error
 #          or an arch arches.sh does not know; 1 when cc-env.sh refuses the arch here, or on failure.
 set -eu
@@ -49,6 +53,13 @@ SOURCE_DATE_EPOCH="$(sh "$SHIPYARD/source-date-epoch.sh")" || die "no SOURCE_DAT
 export SOURCE_DATE_EPOCH
 
 SRC="$(sh "$SELF/fetch-source.sh")" || die "no verified OpenSSL source (see above)"
+sh "$SHIPYARD/apply_patches.sh" "$SRC" "$MAVERICKS_ROOT/patches" >&2 || die "the patches do not apply to $SRC (see above)"
+# spec: INGREDIENTS.md "Patches to OpenSSL" -- libcrypto reads the keychain through Security and
+#       CoreFoundation. LDLIBS reaches every link, the static libcrypto's test programs included,
+#       and -dead_strip_dylibs keeps the two out of every image that does not call them (clang22's
+#       clang.cfg already passes it for x86_64, and arm64 is not left to rely on that).
+LDLIBS="-framework Security -framework CoreFoundation"; export LDLIBS
+LDFLAGS="$LDFLAGS -Wl,-dead_strip_dylibs"; export LDFLAGS
 work="$MAVERICKS_BUILD_ROOT/openssl35"
 bdir="$work/$ARCH"
 inst="$work/install-$ARCH"
