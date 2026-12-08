@@ -56,16 +56,26 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
   the prefix reads the prefix's `openssl.cnf` (none, without the pkg) unless `OPENSSL_CONF` names its
   own, and loads the legacy provider only with `OPENSSL_MODULES` set to its `lib/ossl-modules`; the
   README says so. Changing either needs a
-  patch to OpenSSL, which this repo does not carry (its patches, below, are the keychain union's).
-- **`etc/ssl/openssl.cnf` and the `misc/` scripts** name no prefix and ship as upstream installs them.
+  patch to OpenSSL, which this repo does not carry (its patches, below, are the keychain union's and the
+  `openssl.cnf` drop-in).
+- **`etc/ssl/openssl.cnf`** is upstream's, plus what `patches/0003-openssl-cnf-mavergreen-dropin.patch`
+  appends: a comment and, as its last line, `.include /usr/local/mavergreen/etc/openssl35/openssl.cnf.d`.
+  The product owns the file and every upgrade replaces it. The user owns that directory: their `*.cnf`
+  and `*.conf` files there are read after ours, so they override keys and re-open sections (`[openssl_init]`,
+  say). The pkg's postinstall (`build/postinstall-hook.sh`) creates the directory, mode 755, when it is
+  absent and never touches what it holds; OpenSSL 3.5 survives a missing include target but leaves a
+  "calling stat" error on the thread's error queue, so every install leaves it present. The include is
+  absolute in the standalone archive too: a relocated tree reads the family's drop-in directory when
+  it exists and nothing otherwise. (The pilot of shipyard's QUEUE 260; uninstall support lives there.)
+  The `misc/` scripts name no prefix and ship as upstream installs them.
 
 ## Patches to OpenSSL
 
 `patches/*.patch` change OpenSSL's own source. `build/build-slice.sh` applies them in name order,
 through shipyard's `apply_patches.sh`, to the verified and freshly extracted tree before Configure; a
 patch that does not apply fails the build, naming it. On an OpenSSL bump, refresh any that no longer
-apply against the new source. Both implement the spec's "Trust": libcrypto's default trust is the
-family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "Trust invariants").
+apply against the new source. 0001 and 0002 implement the spec's "Trust": libcrypto's default trust is
+the family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "Trust invariants").
 
 - **Why:** every consumer reaches the keychain's verdict, and the bundle serves those that cannot read
   it. Default trust is whatever the default locations load (the `cert.pem` link, `SSL_CERT_FILE`,
@@ -105,3 +115,7 @@ family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "Trus
   and proves the union and the veto through `openssl verify` and `s_client`.
 - **Upward:** a candidate for upstream OpenSSL as an `org.openssl.keychain` store beside winstore;
   not blocking.
+- **`0003-openssl-cnf-mavergreen-dropin.patch`** appends the drop-in `.include` to upstream's
+  `apps/openssl.cnf`, the file `make install_ssldirs` installs as `openssl.cnf` and `openssl.cnf.dist`
+  (see `etc/ssl/openssl.cnf`, above). `tests/config-dropin-test.sh` shows a drop-in changing what the
+  built `openssl` reads, and the config loading with the directory absent.

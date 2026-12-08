@@ -8,6 +8,14 @@
 #          ca-certs and slim-host bin/*, and its exports-exclude is exactly the one directory entry
 #          share/man/man3/ (the pkg carries man3 pages), with no per-page entry. dev.mavergreen.base
 #          is the first component and the floor is 10.9.5. Neither form carries a static archive.
+#          The helper dev.mavergreen.base carries, run with --root on a scratch copy of both payloads,
+#          links openssl35's bin/openssl-35 and man1 pages into the farm and no man3 page (on Linux it
+#          reads the manifest with stevedore: STEVEDORE, else fetch_stevedore.sh's).
+#          The archive's and the pkg's etc/ssl/openssl.cnf both end, as their last non-blank line, with
+#          the family drop-in include (.include /usr/local/mavergreen/etc/openssl35/openssl.cnf.d).
+#          The pkg's postinstall, run on a scratch copy of both payloads as the target volume, creates
+#          that directory (mode 755) when absent, and run again over a directory holding a user's file
+#          leaves the file and the directory as they were.
 #          The pkg installs nothing outside the prefix but the updater and its LaunchAgent. The
 #          conformance output package.sh captured ($MAVERICKS_BUILD_ROOT/openssl35/conformance.txt)
 #          ends with its "conformance: ok" line. Skips (77) when $DIST is absent.
@@ -107,6 +115,80 @@ test_no_path_outside_prefix() {
   grep -qx "$AGENT" "$T/paths" || complain "the pkg carries no $AGENT"
 }
 
+# spec: build/package.sh --exclude share/man/man3/ -- the entry keeps man3 out of the farm only in a
+#       helper that reads a trailing / as a whole directory; an older one reads it as one literal path
+#       and links every page, minutes per install on 10.9, while the manifest still reads the same. So
+#       the pkg's own helper links the pkg's own payload.
+test_farm_leaves_out_man3() {
+  F="$T/farm"
+  sh "$SHIPYARD/pkg_read.sh" payload "$T/x" dev.mavergreen.base "$F" > /dev/null \
+    || { complain "pkg_read.sh cannot unpack dev.mavergreen.base"; return 0; }
+  set -- "$F"/usr/local/mavergreen/.base/*/mavergreen
+  [ $# -eq 1 ] && [ -f "$1" ] || { complain "dev.mavergreen.base carries no one helper: $*"; return 0; }
+  H=$1
+  sh "$SHIPYARD/pkg_read.sh" payload "$T/x" "$ID" "$F" > /dev/null || { complain "pkg_read.sh cannot unpack $ID"; return 0; }
+  # platform: the helper reads manifests with PlistBuddy where there is one, else with stevedore,
+  #           which off macOS it can find only through STEVEDORE.
+  if [ ! -x /usr/libexec/PlistBuddy ] && [ -z "${STEVEDORE:-}" ]; then
+    STEVEDORE="$(sh "$SHIPYARD/fetch_stevedore.sh")" || { complain "fetch_stevedore.sh gave no stevedore"; return 0; }
+    export STEVEDORE
+  fi
+  sh "$H" --root "$F" link openssl35 > "$T/link.out" 2>&1 \
+    || { complain "the pkg's helper cannot link openssl35: $(head -3 "$T/link.out" | xargs)"; return 0; }
+  FM="$F/usr/local/mavergreen"
+  n3="$(find "$FM/share/man/man3" -type l 2> /dev/null | wc -l | xargs)"
+  [ "$n3" -eq 0 ] || complain "the pkg's helper linked $n3 man3 pages into the farm, e.g. $(find "$FM/share/man/man3" -type l | head -1)"
+  [ -L "$FM/bin/openssl-35" ] || complain "the pkg's helper linked no bin/openssl-35"
+  [ -n "$(find "$FM/share/man/man1" -type l 2> /dev/null | head -1)" ] || complain "the pkg's helper linked no man1 page"
+}
+
+INC='.include /usr/local/mavergreen/etc/openssl35/openssl.cnf.d'
+last_line() { awk 'NF { l = $0 } END { print l }' "$1"; }
+
+# spec: patches/0003-openssl-cnf-mavergreen-dropin.patch -- the file is ours and replaced on every
+#       update; the user's settings are the drop-in directory's, read after it.
+test_cnf_ends_with_include() {
+  m="$(grep -x "\(\./\)\{0,1\}$TOP/etc/ssl/openssl\.cnf" "$T/tar" | head -1)"
+  [ -n "$m" ] || { complain "the archive has no $TOP/etc/ssl/openssl.cnf"; return 0; }
+  tar -xzOf "$ARCHIVE" "$m" > "$T/ar.cnf" || { complain "tar cannot read $m"; return 0; }
+  [ "$(last_line "$T/ar.cnf")" = "$INC" ] || complain "the archive's openssl.cnf ends '$(last_line "$T/ar.cnf")', not '$INC'"
+  sh "$SHIPYARD/pkg_read.sh" payload "$T/x" "$ID" "$T/c" "./$PFX/etc/ssl/openssl.cnf" > /dev/null \
+    || { complain "pkg_read.sh cannot unpack $PFX/etc/ssl/openssl.cnf"; return 0; }
+  [ "$(last_line "$T/c/$PFX/etc/ssl/openssl.cnf")" = "$INC" ] \
+    || complain "the pkg's openssl.cnf ends '$(last_line "$T/c/$PFX/etc/ssl/openssl.cnf")', not '$INC'"
+}
+
+# spec: build/postinstall-hook.sh -- the postinstall is run as Installer runs it, with the scratch
+#       volume as $3; on a volume other than / it loads no agent and does not slim.
+test_postinstall_makes_dropin() {
+  Z="$T/vol"
+  sh "$SHIPYARD/pkg_read.sh" payload "$T/x" dev.mavergreen.base "$Z" > /dev/null || { complain "pkg_read.sh cannot unpack dev.mavergreen.base"; return 0; }
+  sh "$SHIPYARD/pkg_read.sh" payload "$T/x" "$ID" "$Z" > /dev/null || { complain "pkg_read.sh cannot unpack $ID"; return 0; }
+  post=""
+  # the component is picked by the identifier in its PackageInfo, never by name or content
+  for pi in "$T"/x/PackageInfo "$T"/x/*/PackageInfo; do
+    [ -f "$pi" ] && grep -q "identifier=.$ID[\"']" "$pi" && [ -f "${pi%/PackageInfo}/Scripts/postinstall" ] \
+      && post="${pi%/PackageInfo}/Scripts/postinstall"
+  done
+  [ -n "$post" ] || { complain "the pkg has no openssl35 postinstall"; return 0; }
+  if [ ! -x /usr/libexec/PlistBuddy ] && [ -z "${STEVEDORE:-}" ]; then
+    STEVEDORE="$(sh "$SHIPYARD/fetch_stevedore.sh")" || { complain "fetch_stevedore.sh gave no stevedore"; return 0; }
+    export STEVEDORE
+  fi
+  D="$Z/usr/local/mavergreen/etc/openssl35/openssl.cnf.d"
+  [ ! -e "$D" ] || { complain "the payloads already carry $D"; return 0; }
+  sh "$post" "$PKG" "$Z" "$Z" > "$T/post1.out" 2>&1 || { complain "the postinstall failed: $(head -3 "$T/post1.out" | xargs)"; return 0; }
+  [ -d "$D" ] || { complain "the postinstall left no $D"; return 0; }
+  [ ! -L "$D" ] || complain "$D is a link"
+  mode="$(ls -ld "$D" | cut -c1-10)"
+  [ "$mode" = drwxr-xr-x ] || complain "$D is $mode, not drwxr-xr-x"
+  printf '[openssl_init]\n# the user'"'"'s\n' > "$D/10-mine.cnf"
+  cp -p "$D/10-mine.cnf" "$T/mine.before"
+  sh "$post" "$PKG" "$Z" "$Z/" > "$T/post2.out" 2>&1 || { complain "the postinstall failed on an upgrade: $(head -3 "$T/post2.out" | xargs)"; return 0; }
+  cmp -s "$D/10-mine.cnf" "$T/mine.before" || complain "the upgrade changed the user's file in $D"
+  [ "$(ls -A "$D" | xargs)" = 10-mine.cnf ] || complain "the upgrade left $D holding: $(ls -A "$D" | xargs)"
+}
+
 test_conformance_ok() {
   C="${MAVERICKS_BUILD_ROOT:-}/openssl35/conformance.txt"
   [ -n "${MAVERICKS_BUILD_ROOT:-}" ] && [ -f "$C" ] || { complain "no captured conformance output at $C"; return 0; }
@@ -118,7 +200,8 @@ test_conformance_ok() {
 }
 
 for t in test_archive_has_no_cert_pem test_pkg_cert_pem_is_link test_manifest test_base_first_and_floor \
-  test_no_static test_no_path_outside_prefix test_conformance_ok; do
+  test_no_static test_no_path_outside_prefix test_farm_leaves_out_man3 test_cnf_ends_with_include \
+  test_postinstall_makes_dropin test_conformance_ok; do
   bad=0
   "$t"
   if [ "$bad" -eq 0 ]; then echo "ok: $t"; else echo "not ok: $t"; failed=1; fi

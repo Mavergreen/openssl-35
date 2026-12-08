@@ -17,6 +17,10 @@
 #                                                 stamp's arches; build_component_pkg.sh, then
 #                                                 set_install_floor.sh (its default floor, the stamp's host
 #                                                 arches), whose floor the notes and the feed then state
+#                                                 The pkg's postinstall (build/postinstall-hook.sh, via
+#                                                 stage_product.sh --postinstall-hook) creates the user-owned
+#                                                 /usr/local/mavergreen/etc/openssl35/openssl.cnf.d if absent, which
+#                                                 openssl.cnf (patches/0003) includes
 #            build-info-openssl35.txt             what the release was built from (build-info.sh)
 #            RELEASE_NOTES.md                     release-notes.sh --standalone, then its declared-state
 #                                                 marker (release-state-record.sh), before any signing
@@ -134,7 +138,7 @@ set -- "$pkg_root/$PFX"/share/man/man3/*
 [ -e "$1" ] || die "the tree has no share/man/man3 page to keep out of the farm"
 sh "$SHIPYARD/stage_product.sh" --stage "$pkg_root" --product "$P" --name "$NAME" --group openssl \
   --line 35 --version "$V" --requires ca-certs --slim-host 'bin/*' --exclude share/man/man3/ --updater-app "$APP" \
-  --scripts-out "$tmp/scripts" >&2 || die "stage_product.sh failed (above)"
+  --postinstall-hook "$MAVERICKS_ROOT/build/postinstall-hook.sh" --scripts-out "$tmp/scripts" >&2 || die "stage_product.sh failed (above)"
 
 comp="$(sh "$SHIPYARD/build_component_pkg.sh" --root "$pkg_root" --identifier "$ID" --version "$V" \
   --install-location / --scripts "$tmp/scripts" --out "$tmp/$P-component.pkg")" \
