@@ -45,19 +45,19 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
 - **`etc/ssl/cert.pem` is pkg-only:** an absolute link to ca-certs' registered bundle,
   `/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt`, added by
   `stage_pkg_from_archive.sh --pkg-only`; the pkg `--requires ca-certs`. The archive has none:
-  its users set `SSL_CERT_FILE` or pass `-CAfile`.
+  libcrypto's default cert file is then ca-certs' bundle, when that is installed (below); `SSL_CERT_FILE` and `-CAfile` override it.
 - **`bin/c_rehash` is made relative, not declared:** upstream's script sets its install prefix and
   `OPENSSLDIR` as literals. The staged tree finds both from the script's own location instead
   (Perl's `FindBin`), which is the same place in the pkg and anywhere the archive is unpacked, so no
   `standalone-text` deviation is needed. `package.sh` refuses a `c_rehash` that does not set them the
   way upstream's 3.5 does.
-- **Compiled-in directories stay absolute:** `OPENSSLDIR`, `ENGINESDIR` and `MODULESDIR` are strings in
-  libcrypto, which `check-standalone-archive.sh` reports only as warnings. An archive unpacked away from
-  the prefix reads the prefix's `openssl.cnf` (none, without the pkg) unless `OPENSSL_CONF` names its
-  own, and loads the legacy provider only with `OPENSSL_MODULES` set to its `lib/ossl-modules`; the
-  README says so. Changing either needs a
-  patch to OpenSSL, which this repo does not carry (its patches, below, are the keychain union's and the
-  `openssl.cnf` drop-in).
+- **libcrypto finds its tree from its own location** (`patches/0004-darwin-relocatable-dirs.patch`,
+  below), so an unpacked archive works anywhere with no `OPENSSL_CONF`, `OPENSSL_MODULES` or
+  `SSL_CERT_FILE`: its `openssl.cnf`, its `lib/ossl-modules` and `lib/engines-3` are the ones used. The
+  compiled-in `OPENSSLDIR`, `ENGINESDIR` and `MODULESDIR` stay the absolute prefix paths (they are what
+  libcrypto falls back to, and `check-standalone-archive.sh` still reports them as warnings). A
+  relocated tree has no `cert.pem`, so its default cert file is ca-certs' bundle (the pkg's `cert.pem`
+  link names the same file); `SSL_CERT_FILE` and `-CAfile` still win.
 - **`etc/ssl/openssl.cnf`** is upstream's, plus what `patches/0003-openssl-cnf-mavergreen-dropin.patch`
   appends: a comment and, as its last line, `.include /usr/local/mavergreen/etc/openssl35/openssl.cnf.d`.
   The product owns the file and every upgrade replaces it. The user owns that directory: their `*.cnf`
@@ -119,3 +119,32 @@ the family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "
   `apps/openssl.cnf`, the file `make install_ssldirs` installs as `openssl.cnf` and `openssl.cnf.dist`
   (see `etc/ssl/openssl.cnf`, above). `tests/config-dropin-test.sh` shows a drop-in changing what the
   built `openssl` reads, and the config loading with the directory absent.
+- **`0004-darwin-relocatable-dirs.patch`** (`__APPLE__` only; every other platform is unchanged) makes
+  `ossl_get_openssldir`, `ossl_get_enginesdir` and `ossl_get_modulesdir` (`crypto/defaults.c`, where
+  upstream does the same on Windows from the registry) and the `X509_get_default_*` getters
+  (`crypto/x509/x509_def.c`) compute their answers once per process, and `OpenSSL_version(OPENSSL_DIR)`
+  and its siblings (`crypto/cversion.c`, what `openssl version -d -m -e` prints) report them. libcrypto
+  asks `dladdr` for its own file and resolves it with `realpath`; the tree is the directory above the
+  one named `lib` holding it. **Looks like ours, and safe:** libcrypto's file can sit anywhere (`/tmp`,
+  `/usr/local/lib`), and a tree anyone else can write to would let them plant an `openssl.cnf`, a provider
+  or an engine for this process to load, which the root-owned compiled-in directories cannot be made to
+  do. So the tree is used only if `<tree>/etc/ssl/openssl.cnf` is a regular file and each of `<tree>`,
+  `lib`, `etc`, `etc/ssl` and `openssl.cnf`, and `lib/ossl-modules` and `lib/engines-3` when present,
+  passes `lstat` as not a symlink, owned by root or by the owner of libcrypto's file, and neither group-
+  nor other-writable (an archive unpacked by a user is theirs, and 755/644, so it passes). Then
+  `OPENSSLDIR` is `<tree>/etc/ssl`, `MODULESDIR` `<tree>/lib/ossl-modules` and
+  `ENGINESDIR` `<tree>/lib/engines-3`, and the x509 defaults and the default CT log list
+  (`ct_log_list.cnf`, `crypto/ct/ct_log.c`) take upstream's suffixes from the first.
+  **Fallback:** if any step fails, the test fails, or a path would not fit in a `PATH_MAX` buffer, all
+  three keep their compiled-in values and are never mixed; so an app that copies `libcrypto.3.dylib`
+  alone into its bundle behaves as before, and the pkg at its home path derives exactly its compiled-in
+  values. **Cert file:** if the chosen `<OPENSSLDIR>/cert.pem` does not exist, the default cert file is
+  `/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt` (the family's trust invariant
+  puts that contract path first among bundles), whether the directories were derived or compiled in;
+  the check is made once per process. Environment variables keep their upstream precedence
+  (`OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), and nothing
+  new is read. The keychain union (0001, 0002) is untouched: it hooks the default-file load, so its
+  anchors and its Deny veto apply whatever that resolves to, a missing file included.
+  `tests/relocation-test.sh` runs a relocated copy with the environment unset, and copies with one
+  defect each (a directory not named `lib`, group- or other-writable, a symlink), and
+  `tests/macho-contract-test.sh` holds libcrypto to the three compiled-in strings.

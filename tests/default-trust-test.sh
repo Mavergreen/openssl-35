@@ -13,9 +13,14 @@
 #          (SSL_CERT_FILE, SSL_CERT_DIR) its own etc/ssl/cert.pem and etc/ssl/certs, so nothing
 #          installed at the prefix is read: the copy's openssl makes a root and a leaf it signs
 #          (generated here; no fixture PEM is committed). With cert.pem linked to that root, a
-#          default `openssl verify` of the leaf succeeds, which shows the default reads cert.pem; with
-#          cert.pem linked to a file that does not exist, it fails with error 20 (unable to get local
-#          issuer certificate), and `openssl verify -CAfile <root>` still succeeds.
+#          default `openssl verify` of the leaf succeeds; with cert.pem linked to a file that does not
+#          exist, it fails with error 20 (unable to get local issuer certificate), and
+#          `openssl verify -CAfile <root>` still succeeds. SSL_CERT_FILE names the copy's cert.pem, so
+#          these show that verification with no -CAfile reads the file the default location names and
+#          fails closed when it is missing; that the compiled-in default is the product's own cert.pem
+#          rests on the OPENSSLDIR check above (with SSL_CERT_FILE unset, the default location is
+#          X509_get_default_cert_file(), OPENSSLDIR/cert.pem) and on smoke-mavericks.sh's s_client,
+#          which runs with SSL_CERT_FILE unset through the installed link.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 fail() { echo "FAIL: $1"; exit 1; }
@@ -35,8 +40,10 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/default-trust-test.XXXXXX")"; trap 'rm -rf "$T"'
 
 [ -f "$P/lib/libcrypto.3.dylib" ] || fail "$P has no lib/libcrypto.3.dylib"
 [ -f "$P/etc/ssl/openssl.cnf" ] || fail "$P has no etc/ssl/openssl.cnf"
-LC_ALL=C tr -c '[:print:]' '\n' < "$P/lib/libcrypto.3.dylib" | sed -n 's/^.*\(OPENSSLDIR: ".*"\).*$/\1/p' | LC_ALL=C sort -u > "$T/dirs"
-[ "$(cat "$T/dirs")" = "OPENSSLDIR: \"$DIR\"" ] || fail "libcrypto's compiled-in OPENSSLDIR is '$(cat "$T/dirs" | xargs)', not $DIR"
+# libcrypto carries OPENSSLDIR as a bare string (patches/0004: the version text is built at run time
+# from the directory libcrypto settled on, and this one is what it falls back to).
+LC_ALL=C tr -c '[:print:]' '\n' < "$P/lib/libcrypto.3.dylib" | grep -E '^/.*/etc/ssl$' | LC_ALL=C sort -u > "$T/dirs"
+[ "$(cat "$T/dirs")" = "$DIR" ] || fail "libcrypto's compiled-in OPENSSLDIR is '$(cat "$T/dirs" | xargs)', not $DIR"
 echo "ok: libcrypto's OPENSSLDIR is $DIR"
 if [ -e "$P/etc/ssl/cert.pem" ] || [ -L "$P/etc/ssl/cert.pem" ]; then
   [ -L "$P/etc/ssl/cert.pem" ] || fail "$P/etc/ssl/cert.pem is not a link"

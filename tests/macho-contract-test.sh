@@ -17,8 +17,10 @@
 #          intact ad-hoc signature (macho-pure-go.py). No load, rpath, Mach-O string or other file
 #          names $MAVERICKS_BUILD_ROOT or the SDK cache, and no Mach-O string names a /usr/local path
 #          but the compiled-in etc/ssl, lib/engines-3 and lib/ossl-modules under the prefix, or a path
-#          beneath them. Skips (77) when MAVERICKS_BUILD_ROOT is unset
-#          or the merged tree is absent.
+#          beneath them, and in libcrypto alone ca-certs' registered bundle; libcrypto carries each of
+#          the three directories exactly (the values it falls back to when it does not find itself in
+#          a tree of its own: patches/0004) and the bundle. Skips (77) when MAVERICKS_BUILD_ROOT is
+#          unset or the merged tree is absent.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 [ -n "${MAVERICKS_BUILD_ROOT:-}" ] || { echo "macho-contract-test: MAVERICKS_BUILD_ROOT unset; nothing to read"; exit 77; }
@@ -122,11 +124,23 @@ while IFS= read -r f; do
   "$STRINGS" -a "$f" > "$T/strings" || fail "$STRINGS $rel"
   if grep -qF "$MAVERICKS_BUILD_ROOT" "$T/strings"; then complain "$rel has a string naming $MAVERICKS_BUILD_ROOT"; fi
   # spec: no /usr/local path beyond the declared ones -- OPENSSLDIR, ENGINESDIR and MODULESDIR are
-  #       compiled in; any other (a pkgsrc or Homebrew path, a stray *DIR) would be read at run time.
-  { grep -o '/usr/local[^"[:space:]\\]*' "$T/strings" || :; } | LC_ALL=C sort -u | awk -v p="/$PFX" '
+  #       compiled in (and libcrypto finds its own tree at run time, patches/0004: these are what it
+  #       falls back to); any other (a pkgsrc or Homebrew path, a stray *DIR) would be read at run time.
+  #       The one other is ca-certs' registered bundle, libcrypto's default cert file when the
+  #       directory it settled on has no cert.pem, and only libcrypto's.
+  CA=/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt
+  { grep -o '/usr/local[^"[:space:]\\]*' "$T/strings" || :; } | LC_ALL=C sort -u > "$T/usrlocal-all"
+  awk -v p="/$PFX" -v ca="$CA" -v lc="$rel" '
     { for (i = 1; i <= 3; i++) { d = p "/" (i == 1 ? "etc/ssl" : i == 2 ? "lib/engines-3" : "lib/ossl-modules")
         if ($0 == d || index($0, d "/") == 1) next }
-      print }' > "$T/usrlocal"
+      if ($0 == ca && lc == "lib/libcrypto.3.dylib") next
+      print }' "$T/usrlocal-all" > "$T/usrlocal"
+  if [ "$rel" = lib/libcrypto.3.dylib ]; then
+    for d in etc/ssl lib/engines-3 lib/ossl-modules; do
+      grep -qxF "/$PFX/$d" "$T/usrlocal-all" || complain "$rel has no compiled-in /$PFX/$d"
+    done
+    grep -qxF "$CA" "$T/usrlocal-all" || complain "$rel does not name ca-certs' bundle $CA"
+  fi
   while IFS= read -r u; do complain "$rel names $u, outside the declared /$PFX/{etc/ssl,lib/engines-3,lib/ossl-modules}"; done < "$T/usrlocal"
   case " $got " in
     *" arm64 "*)

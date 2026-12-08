@@ -1,0 +1,388 @@
+--- a/crypto/defaults.c
++++ b/crypto/defaults.c
+@@ -13,6 +13,15 @@
+ #include "internal/cryptlib.h"
+ #include "internal/e_os.h"
+ 
++#if defined(__APPLE__)
++#include <dlfcn.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#endif
++
+ #if defined(_WIN32) && defined(OSSL_WINCTX)
+ 
+ #define TOSTR(x) #x
+@@ -143,6 +152,110 @@
+ }
+ #endif /* defined(_WIN32) && defined(OSSL_WINCTX) */
+ 
++#if defined(__APPLE__)
++/*
++ * openssl-35: libcrypto finds its tree from its own location, so that the
++ * standalone archive works unpacked anywhere with no environment variables.
++ * The tree T is the directory above the "lib" directory holding libcrypto's
++ * file (after realpath), and is used only if it looks like ours, and only if
++ * it is as safe as the root-owned compiled-in directories it replaces:
++ * libcrypto's own file may sit anywhere, /tmp or /usr/local/lib included, and
++ * a T that anyone else can write to would let them plant an openssl.cnf, a
++ * provider or an engine that this process then loads. So each of T, T/lib,
++ * T/etc, T/etc/ssl and T/etc/ssl/openssl.cnf (which must be a regular file),
++ * and T/lib/ossl-modules and T/lib/engines-3 when they exist, must pass
++ * lstat as not a symlink, of the right type, owned by root or by the owner of
++ * libcrypto's file, and neither group- nor other-writable. (A tree a user
++ * unpacked from the archive is theirs and passes; a copy dropped into a
++ * shared directory beside someone else's etc/ssl does not.) If it is used,
++ * OPENSSLDIR, MODULESDIR and ENGINESDIR all name places in T. In every other
++ * case (no dladdr, no realpath, a path that does not fit, no such file, a
++ * failed check) all three keep their compiled-in values: they are never mixed.
++ */
++static char darwin_openssldir[PATH_MAX];
++static char darwin_enginesdir[PATH_MAX];
++static char darwin_modulesdir[PATH_MAX];
++static const char *darwin_openssldirptr = OPENSSLDIR;
++static const char *darwin_enginesdirptr = ENGINESDIR;
++static const char *darwin_modulesdirptr = MODULESDIR;
++
++/*
++ * Whether T plus suffix passes the checks above: a directory (or, with
++ * regular set, a regular file), not a symlink, owned by root or by owner, not
++ * writable by group or others. A name that does not exist passes only when
++ * optional is set.
++ */
++static int darwin_path_safe(const char *tree, const char *suffix, int regular,
++    int optional, uid_t owner)
++{
++    char path[PATH_MAX];
++    struct stat st;
++
++    OPENSSL_strlcpy(path, tree, sizeof(path));
++    OPENSSL_strlcat(path, suffix, sizeof(path));
++    if (lstat(path, &st) != 0)
++        return optional && errno == ENOENT;
++    if (S_ISLNK(st.st_mode))
++        return 0;
++    if (regular ? !S_ISREG(st.st_mode) : !S_ISDIR(st.st_mode))
++        return 0;
++    if (st.st_uid != 0 && st.st_uid != owner)
++        return 0;
++    return (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
++}
++
++static CRYPTO_ONCE defaults_setup_init = CRYPTO_ONCE_STATIC_INIT;
++
++DEFINE_RUN_ONCE_STATIC(do_defaults_setup)
++{
++    Dl_info info;
++    char tree[PATH_MAX];
++    struct stat st;
++    char *slash;
++    uid_t owner;
++
++    if (dladdr((const void *)ossl_get_openssldir, &info) == 0
++        || info.dli_fname == NULL
++        || realpath(info.dli_fname, tree) == NULL
++        || stat(tree, &st) != 0)
++        return 1;
++    owner = st.st_uid;
++    /* tree is libcrypto's file: T/lib/libcrypto.3.dylib. Drop two components. */
++    if ((slash = strrchr(tree, '/')) == NULL)
++        return 1;
++    *slash = '\0';
++    if ((slash = strrchr(tree, '/')) == NULL || strcmp(slash, "/lib") != 0)
++        return 1;
++    *slash = '\0';
++    /*
++     * The longest name built from T here or in x509_def.c or ct_log.c is
++     * under 64 bytes longer than T, so a T that leaves that much room fits
++     * everywhere. An empty T (libcrypto in /lib) is not a tree of ours.
++     */
++    if (tree[0] == '\0' || strlen(tree) + 64 >= PATH_MAX)
++        return 1;
++    if (!darwin_path_safe(tree, "", 0, 0, owner)
++        || !darwin_path_safe(tree, "/lib", 0, 0, owner)
++        || !darwin_path_safe(tree, "/etc", 0, 0, owner)
++        || !darwin_path_safe(tree, "/etc/ssl", 0, 0, owner)
++        || !darwin_path_safe(tree, "/etc/ssl/openssl.cnf", 1, 0, owner)
++        || !darwin_path_safe(tree, "/lib/ossl-modules", 0, 1, owner)
++        || !darwin_path_safe(tree, "/lib/engines-3", 0, 1, owner))
++        return 1;
++
++    OPENSSL_strlcpy(darwin_openssldir, tree, sizeof(darwin_openssldir));
++    OPENSSL_strlcat(darwin_openssldir, "/etc/ssl", sizeof(darwin_openssldir));
++    OPENSSL_strlcpy(darwin_enginesdir, tree, sizeof(darwin_enginesdir));
++    OPENSSL_strlcat(darwin_enginesdir, "/lib/engines-3", sizeof(darwin_enginesdir));
++    OPENSSL_strlcpy(darwin_modulesdir, tree, sizeof(darwin_modulesdir));
++    OPENSSL_strlcat(darwin_modulesdir, "/lib/ossl-modules", sizeof(darwin_modulesdir));
++    darwin_openssldirptr = darwin_openssldir;
++    darwin_enginesdirptr = darwin_enginesdir;
++    darwin_modulesdirptr = darwin_modulesdir;
++    return 1;
++}
++#endif /* defined(__APPLE__) */
++
+ /**
+  * @brief Get the directory where OpenSSL is installed.
+  *
+@@ -154,6 +267,9 @@
+     if (!RUN_ONCE(&defaults_setup_init, do_defaults_setup))
+         return NULL;
+     return (const char *)openssldirptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&defaults_setup_init, do_defaults_setup);
++    return darwin_openssldirptr;
+ #else
+     return OPENSSLDIR;
+ #endif
+@@ -170,6 +286,9 @@
+     if (!RUN_ONCE(&defaults_setup_init, do_defaults_setup))
+         return NULL;
+     return (const char *)enginesdirptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&defaults_setup_init, do_defaults_setup);
++    return darwin_enginesdirptr;
+ #else
+     return ENGINESDIR;
+ #endif
+@@ -186,6 +305,9 @@
+     if (!RUN_ONCE(&defaults_setup_init, do_defaults_setup))
+         return NULL;
+     return (const char *)modulesdirptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&defaults_setup_init, do_defaults_setup);
++    return darwin_modulesdirptr;
+ #else
+     return MODULESDIR;
+ #endif
+--- a/crypto/x509/x509_def.c
++++ b/crypto/x509/x509_def.c
+@@ -14,6 +14,12 @@
+ #include <openssl/crypto.h>
+ #include <openssl/x509.h>
+ 
++#if defined(__APPLE__)
++#include <limits.h>
++#include <string.h>
++#include <sys/stat.h>
++#endif
++
+ #if defined(_WIN32)
+ 
+ static char x509_private_dir[MAX_PATH + 1];
+@@ -65,11 +71,67 @@
+ }
+ #endif
+ 
++#if defined(__APPLE__)
++/*
++ * openssl-35: the defaults derive from ossl_get_openssldir() (crypto/defaults.c), which is the
++ * compiled-in OPENSSLDIR unless libcrypto found itself in a tree of its own. The suffixes are
++ * upstream's. The derived names always fit: defaults.c leaves 64 bytes of room in PATH_MAX.
++ */
++#define OPENSSL35_CA_CERTS_BUNDLE \
++    "/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt"
++
++static char x509_private_dir[PATH_MAX];
++static char x509_cert_area[PATH_MAX];
++static char x509_cert_dir[PATH_MAX];
++static char x509_cert_file[PATH_MAX];
++
++static const char *x509_private_dirptr = X509_PRIVATE_DIR;
++static const char *x509_cert_areaptr = X509_CERT_AREA;
++static const char *x509_cert_dirptr = X509_CERT_DIR;
++static const char *x509_cert_fileptr = X509_CERT_FILE;
++
++static void derive_default_path(char *pathname, const char *dir, const char *suffix)
++{
++    OPENSSL_strlcpy(pathname, dir, PATH_MAX);
++    OPENSSL_strlcat(pathname, suffix, PATH_MAX);
++}
++
++static CRYPTO_ONCE openssldir_setup_init = CRYPTO_ONCE_STATIC_INIT;
++DEFINE_RUN_ONCE_STATIC(do_openssldir_setup)
++{
++    const char *dir = ossl_get_openssldir();
++    struct stat st;
++
++    if (dir == NULL || strlen(dir) + 64 >= PATH_MAX)
++        dir = NULL;
++    if (dir != NULL) {
++        derive_default_path(x509_private_dir, dir, "/private");
++        derive_default_path(x509_cert_area, dir, "");
++        derive_default_path(x509_cert_dir, dir, "/certs");
++        derive_default_path(x509_cert_file, dir, "/cert.pem");
++        x509_private_dirptr = x509_private_dir;
++        x509_cert_areaptr = x509_cert_area;
++        x509_cert_dirptr = x509_cert_dir;
++        x509_cert_fileptr = x509_cert_file;
++    }
++    /*
++     * With no cert.pem in the chosen directory (the standalone archive has none), the default
++     * file is ca-certs' registered bundle, the target of the pkg's own cert.pem link.
++     */
++    if (stat(x509_cert_fileptr, &st) != 0)
++        x509_cert_fileptr = OPENSSL35_CA_CERTS_BUNDLE;
++    return 1;
++}
++#endif
++
+ const char *X509_get_default_private_dir(void)
+ {
+ #if defined(_WIN32)
+     RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
+     return x509_private_dirptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
++    return x509_private_dirptr;
+ #else
+     return X509_PRIVATE_DIR;
+ #endif
+@@ -80,6 +142,9 @@
+ #if defined(_WIN32)
+     RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
+     return x509_cert_areaptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
++    return x509_cert_areaptr;
+ #else
+     return X509_CERT_AREA;
+ #endif
+@@ -90,6 +155,9 @@
+ #if defined(_WIN32)
+     RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
+     return x509_cert_dirptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
++    return x509_cert_dirptr;
+ #else
+     return X509_CERT_DIR;
+ #endif
+@@ -100,6 +168,9 @@
+ #if defined(_WIN32)
+     RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
+     return x509_cert_fileptr;
++#elif defined(__APPLE__)
++    (void)RUN_ONCE(&openssldir_setup_init, do_openssldir_setup);
++    return x509_cert_fileptr;
+ #else
+     return X509_CERT_FILE;
+ #endif
+--- a/crypto/cversion.c
++++ b/crypto/cversion.c
+@@ -8,6 +8,9 @@
+  */
+ 
+ #include <stdio.h>
++#if defined(__APPLE__)
++#include <limits.h>
++#endif
+ #include <openssl/bio.h>
+ #include "internal/e_os.h"
+ #include "internal/cryptlib.h"
+@@ -48,6 +51,29 @@
+ 
+ extern char ossl_cpu_info_str[];
+ 
++#if defined(__APPLE__)
++/*
++ * openssl-35: the directories libcrypto reports are the ones it uses (crypto/defaults.c).
++ * The buffers hold PATH_MAX plus the longest label, "OPENSSLDIR: \"\"".
++ */
++static char openssldir[PATH_MAX + 15];
++static char enginesdir[PATH_MAX + 15];
++static char modulesdir[PATH_MAX + 15];
++
++static CRYPTO_ONCE version_strings_once = CRYPTO_ONCE_STATIC_INIT;
++
++DEFINE_RUN_ONCE_STATIC(version_strings_setup)
++{
++    BIO_snprintf(openssldir, sizeof(openssldir), "OPENSSLDIR: \"%s\"",
++        ossl_get_openssldir());
++    BIO_snprintf(enginesdir, sizeof(enginesdir), "ENGINESDIR: \"%s\"",
++        ossl_get_enginesdir());
++    BIO_snprintf(modulesdir, sizeof(modulesdir), "MODULESDIR: \"%s\"",
++        ossl_get_modulesdir());
++    return 1;
++}
++#endif
++
+ #if defined(_WIN32) && defined(OSSL_WINCTX)
+ /* size: MAX_PATH + sizeof("OPENSSLDIR: \"\"") */
+ static char openssldir[MAX_PATH + 15];
+@@ -78,7 +104,7 @@
+ 
+ const char *OpenSSL_version(int t)
+ {
+-#if defined(_WIN32) && defined(OSSL_WINCTX)
++#if defined(__APPLE__) || (defined(_WIN32) && defined(OSSL_WINCTX))
+     /* Cannot really fail but we would return empty strings anyway */
+     (void)RUN_ONCE(&version_strings_once, version_strings_setup);
+ #endif
+@@ -96,7 +122,7 @@
+         return compiler_flags;
+     case OPENSSL_PLATFORM:
+         return PLATFORM;
+-#if defined(_WIN32) && defined(OSSL_WINCTX)
++#if defined(__APPLE__) || (defined(_WIN32) && defined(OSSL_WINCTX))
+     case OPENSSL_DIR:
+         return openssldir;
+     case OPENSSL_ENGINES_DIR:
+--- a/crypto/ct/ct_log.c
++++ b/crypto/ct/ct_log.c
+@@ -17,6 +17,10 @@
+ #include <openssl/safestack.h>
+ 
+ #include "internal/cryptlib.h"
++#include "internal/thread_once.h"
++#if defined(__APPLE__)
++#include <limits.h>
++#endif
+ 
+ /*
+  * Information about a CT log server.
+@@ -158,12 +162,41 @@
+         store->libctx, store->propq);
+ }
+ 
++#if defined(__APPLE__)
++/*
++ * openssl-35: the default CT log list lives in the OPENSSLDIR libcrypto settled
++ * on (crypto/defaults.c), not in the compiled-in one. The name always fits:
++ * defaults.c leaves 64 bytes of room in PATH_MAX.
++ */
++static char ctlog_file[PATH_MAX];
++static const char *ctlog_fileptr = CTLOG_FILE;
++static CRYPTO_ONCE ctlog_file_init = CRYPTO_ONCE_STATIC_INIT;
++
++DEFINE_RUN_ONCE_STATIC(do_ctlog_file_setup)
++{
++    const char *dir = ossl_get_openssldir();
++
++    if (dir != NULL && strlen(dir) + 64 < PATH_MAX) {
++        OPENSSL_strlcpy(ctlog_file, dir, sizeof(ctlog_file));
++        OPENSSL_strlcat(ctlog_file, "/ct_log_list.cnf", sizeof(ctlog_file));
++        ctlog_fileptr = ctlog_file;
++    }
++    return 1;
++}
++#endif
++
+ int CTLOG_STORE_load_default_file(CTLOG_STORE *store)
+ {
+     const char *fpath = ossl_safe_getenv(CTLOG_FILE_EVP);
+ 
+-    if (fpath == NULL)
++    if (fpath == NULL) {
++#if defined(__APPLE__)
++        (void)RUN_ONCE(&ctlog_file_init, do_ctlog_file_setup);
++        fpath = ctlog_fileptr;
++#else
+         fpath = CTLOG_FILE;
++#endif
++    }
+ 
+     return CTLOG_STORE_load_file(store, fpath);
+ }

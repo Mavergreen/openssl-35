@@ -249,6 +249,7 @@ jobs:
             sh tests/smoke-mavericks.sh "$OPENSSL35_VERSION"
             sh tests/default-trust-test.sh /usr/local/mavergreen/openssl35
             sh tests/config-dropin-test.sh /usr/local/mavergreen/openssl35
+            sh tests/relocation-test.sh /usr/local/mavergreen/openssl35
             [ -d /usr/local/mavergreen/etc/openssl35/openssl.cnf.d ] || { echo "the pkg's postinstall left no openssl.cnf.d"; exit 1; }
             sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
             sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
@@ -300,6 +301,8 @@ jobs:
         run: sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
       - name: The keychain union and its Deny veto, through the installed tree
         run: sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
+      - name: A relocated copy finds its own tree
+        run: sh tests/relocation-test.sh /usr/local/mavergreen/openssl35
       - name: The openssl.cnf drop-in directory exists and is read
         run: |
           sh tests/config-dropin-test.sh /usr/local/mavergreen/openssl35

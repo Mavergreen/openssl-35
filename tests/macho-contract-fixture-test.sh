@@ -60,12 +60,13 @@ arm64_obj() {
 slice_x86_64() {
   p="$1/$PFX"; mkdir -p "$p/bin" "$p/lib/ossl-modules" "$T/src"
   # spec: the contract allows /usr/local strings only under the declared OPENSSLDIR, ENGINESDIR and
-  #       MODULESDIR, which libcrypto names alone, in its own strings and in buildinf's compiler line.
+  #       MODULESDIR, which libcrypto names alone, in its own strings and in buildinf's compiler line,
+  #       and ca-certs' registered bundle, which is libcrypto's alone.
   cat > "$T/src/c.c" << EOF
 int c(void) { return 1; }
 const char *d(int i) {
   static const char *s[] = { "/$PFX/etc/ssl", "/$PFX/etc/ssl/cert.pem", "/$PFX/lib/engines-3",
-    "/$PFX/lib/ossl-modules", "compiler: cc -DOPENSSLDIR=\\\\\"/$PFX/etc/ssl\\\\\" -DMODULESDIR=\\\\\"/$PFX/lib/ossl-modules\\\\\"" };
+    "/$PFX/lib/ossl-modules", "/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt", "compiler: cc -DOPENSSLDIR=\\\\\"/$PFX/etc/ssl\\\\\" -DMODULESDIR=\\\\\"/$PFX/lib/ossl-modules\\\\\"" };
   return s[i];
 }
 EOF
