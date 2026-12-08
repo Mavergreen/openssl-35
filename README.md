@@ -18,6 +18,8 @@ and installed under `/usr/local/mavergreen/openssl35`.
 
 ## Standalone archive limitation
 
-The standalone archive carries no `cert.pem`: set `SSL_CERT_FILE` or pass `-CAfile`. The module and
-engine directories are compiled in as absolute paths, so an archive unpacked outside the pkg prefix
-needs `OPENSSL_MODULES` set to load the legacy provider.
+The standalone archive carries no `cert.pem`: set `SSL_CERT_FILE` or pass `-CAfile`. The module,
+engine and configuration directories are compiled in as absolute paths, so an archive unpacked
+outside the pkg prefix needs `OPENSSL_MODULES` set to its `lib/ossl-modules` to load the legacy
+provider, and `OPENSSL_CONF` set to read its `etc/ssl/openssl.cnf`. `bin/c_rehash` finds the archive's
+own `openssl` and `etc/ssl/certs` wherever it is unpacked.
