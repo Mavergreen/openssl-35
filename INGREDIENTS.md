@@ -8,9 +8,12 @@ Everything baked into the shipped artifacts, and how a change to it reaches a re
 | OpenSSL 3.5 (own upstream) | `UPSTREAM_VERSION` | ✅ `github-releases` on `openssl/openssl` (`^openssl-(?<version>.+)$`), capped to `<3.6` | `release.yml` on push to main cuts `-mavericks.1` |
 | clang22 (the compiler, which ships: its `clang.cfg` supplies the 10.9 target and floor, and the build links Recaulk) | `components/clang22/version` | ✅ `github-releases` on `Mavergreen/clang-22`, `-mavericks.N` versioning | repackage |
 | Sparkle framework (in the updater), the updater's sources and the packaging scripts | shipyard (`Mavergreen/shipyard@v1`) | ✅ the github-actions manager tracks the tag, once the workflows land | `@v1` moves without a pin change, so nothing repackages by itself |
+| ca-certs (CI only: the on-target job installs it in the 10.9 guest before this pkg, which `--requires ca-certs`, so `tests/smoke-mavericks.sh`'s `s_client` verifies against its bundle; nothing of it ships) | `components/ca-certs/version` | ✅ `github-releases` on `Mavergreen/ca-certs`, `-mavericks.N` versioning | no release: nothing shipped changes |
+| make (CI only: the on-target job installs it in the 10.9 guest, which has no Command Line Tools and so no working make, for upstream's `make test`; nothing of it ships) | `components/make/version` | ✅ `github-releases` on `Mavergreen/make`, `-mavericks.N` versioning | no release: nothing shipped changes |
+| longboat (CI only: the on-target job installs it in the 10.9 guest and runs `longboat sdk install 10.9`, which clang22's pkg requires for `tests/consumer-link-test.sh`; nothing of it ships) | `components/longboat/version` | ✅ `github-releases` on `Mavergreen/longboat`, `YYYYMMDD.N` versioning | no release: nothing shipped changes |
 
-Planned, CI only (nothing of them ships; each gets a Renovate manager and no repackage): ca-certs,
-make and longboat, pinned under `components/` when the on-target job lands.
+The three CI-only pins stay out of the repackage caller's `paths:`, so a bump re-runs CI and
+releases nothing.
 
 ## Versioning
 
