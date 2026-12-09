@@ -1,0 +1,1 @@
+VERSION    # release.yml's build job stamps the version the ver job derived here, for shipyard's packaging scripts; gitignored
