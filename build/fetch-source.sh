@@ -1,13 +1,18 @@
 #!/bin/sh
 # platform: host-agnostic
-#   usage: sh build/fetch-source.sh
+#   usage: sh build/fetch-source.sh ARCH
 #          Prints the absolute path of a freshly extracted, verified OpenSSL source tree under
-#          $MAVERICKS_BUILD_ROOT/openssl35/src. Reads only UPSTREAM_VERSION. The tarball is checked
+#          $MAVERICKS_BUILD_ROOT/openssl35/src-ARCH, one per slice: a slice's build tree is packed
+#          with its own source, which no other slice's extract or patch touches. Reads only
+#          UPSTREAM_VERSION. The tarball is checked
 #          against upstream's own openssl-<v>.tar.gz.sha256 release asset, fetched afresh every run;
 #          an absent asset is a failure, never a skip. OPENSSL_RELEASES replaces
 #          https://github.com/openssl/openssl/releases/download (tests use file://).
 set -eu
 SELF="$(cd "$(dirname "$0")" && pwd)"
+[ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: fetch-source.sh ARCH" >&2; exit 2; }
+case "$1" in */*|.*) echo "fetch-source.sh: '$1' is not an arch" >&2; exit 2 ;; esac
+ARCH=$1
 . "$SELF/lib.sh"
 . "$SHIPYARD/mavericks_fetch.sh"
 
@@ -17,7 +22,7 @@ name="openssl-$V.tar.gz"
 base="${OPENSSL_RELEASES:-https://github.com/openssl/openssl/releases/download}/openssl-$V"
 work="$MAVERICKS_BUILD_ROOT/openssl35"
 cache="$work/cache"
-src="$work/src"
+src="$work/src-$ARCH"
 mkdir -p "$cache"
 
 sumfile="$(mktemp "$cache/.$name.sha256.XXXXXX")"

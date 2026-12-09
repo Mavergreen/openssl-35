@@ -166,7 +166,7 @@ test_configure_line() {
   has configure "SOURCE_DATE_EPOCH=1700000000"
   has configure "pwd=$MBR/openssl35/x86_64"
   has cc-env "--sh --arch x86_64 $repo/components/clang22"
-  grep -q "^$MBR/openssl35/src/openssl-$V/Configure " "$LOG/perl" || fail "Configure was not run by \$PERL out of tree"
+  grep -q "^$MBR/openssl35/src-x86_64/openssl-$V/Configure " "$LOG/perl" || fail "Configure was not run by \$PERL out of tree"
 }
 
 test_arm64_target() {

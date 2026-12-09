@@ -56,8 +56,8 @@ rm -rf "$out" "$stamp" || die "cannot remove the previous $out and $stamp"
 
 sh "$SHIPYARD/assert-tree-clean.sh" --record >&2 || die "cannot record the source tree before the build"
 
-# platform: build-slice.sh extracts the one shared source tree, $work/src, afresh on every run, so
-#           two slices building at once would pull it from under each other: one at a time.
+# platform: each slice has its own source tree ($work/src-ARCH), but each make already uses every
+#           CPU, so the slices run one at a time.
 for a in $BUILT; do
   root="$(sh "$SELF/build-slice.sh" "$a")" || die "the $a slice failed (see above)"
   [ "$root" = "$work/install-$a" ] || die "build-slice.sh $a printed '$root', not $work/install-$a"

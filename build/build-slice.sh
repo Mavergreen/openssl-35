@@ -52,7 +52,7 @@ CFLAGS="$CFLAGS -O3"; export CFLAGS
 SOURCE_DATE_EPOCH="$(sh "$SHIPYARD/source-date-epoch.sh")" || die "no SOURCE_DATE_EPOCH (see above)"
 export SOURCE_DATE_EPOCH
 
-SRC="$(sh "$SELF/fetch-source.sh")" || die "no verified OpenSSL source (see above)"
+SRC="$(sh "$SELF/fetch-source.sh" "$ARCH")" || die "no verified OpenSSL source (see above)"
 sh "$SHIPYARD/apply_patches.sh" "$SRC" "$MAVERICKS_ROOT/patches" >&2 || die "the patches do not apply to $SRC (see above)"
 # spec: INGREDIENTS.md "Patches to OpenSSL" -- libcrypto reads the keychain through Security and
 #       CoreFoundation. LDLIBS reaches every link, the static libcrypto's test programs included,
