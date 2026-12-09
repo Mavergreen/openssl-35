@@ -31,6 +31,10 @@ releases nothing.
 - upstream: UPSTREAM_VERSION
 - clang22: components/clang22/version
 
+## Trust
+
+- trust: keychain-union: tests/trust-keychain-test.sh
+
 ## Conformance deviations
 
 - arm64:usr/local/mavergreen/openssl35/*: python-315's arm64 slice links it for _ssl and _hashlib, on Apple Silicon developers' Macs that build and test Mavericks artifacts
