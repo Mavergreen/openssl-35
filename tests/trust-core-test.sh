@@ -24,7 +24,7 @@ mkdir -p "$T/src"
 for f in keychain_union_core.c keychain_union_core.h; do
   [ -f "$T/src/crypto/x509/$f" ] || fail "$CORE adds no crypto/x509/$f"
 done
-if grep -n 'Security/\|CoreFoundation/\|<openssl/\|"internal/\|"crypto/' "$T/src/crypto/x509/keychain_union_core.c" "$T/src/crypto/x509/keychain_union_core.h"; then
+if grep -En 'Security/|CoreFoundation/|<openssl/|"internal/|"crypto/' "$T/src/crypto/x509/keychain_union_core.c" "$T/src/crypto/x509/keychain_union_core.h"; then
   fail "the core includes an Apple or OpenSSL header; it must build on its own"
 fi
 

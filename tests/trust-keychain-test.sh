@@ -244,7 +244,8 @@ cli() {
 }
 ok() { echo "ok: $1"; }
 want_ok() { # what
-  grep -q 'leaf.pem: OK$\|Verify return code: 0 (ok)' "$T/out" || fail "$1: $(cat "$T/out")"
+  # platform: 10.9's grep reads \| in a basic regex as a literal |, so alternation is -E.
+  grep -Eq 'leaf\.pem: OK$|Verify return code: 0 \(ok\)' "$T/out" || fail "$1: $(cat "$T/out")"
   ok "$1"
 }
 want_err() { # what pattern
