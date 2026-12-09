@@ -51,8 +51,9 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
   `stage_pkg_from_archive.sh --pkg-only`; the pkg `--requires ca-certs`. The archive has none:
   libcrypto's default cert file is then ca-certs' bundle, when that is installed (below); `SSL_CERT_FILE` and `-CAfile` override it.
 - **`bin/c_rehash` is made relative, not declared:** upstream's script sets its install prefix and
-  `OPENSSLDIR` as literals. The staged tree finds both from the script's own location instead
-  (Perl's `FindBin`), which is the same place in the pkg and anywhere the archive is unpacked, so no
+  `OPENSSLDIR` as literals. The staged tree finds its prefix from the script's own location (Perl's
+  `FindBin::RealBin`) and asks that prefix's `bin/openssl version -d` for `OPENSSLDIR`. So it
+  uses the directory libcrypto settled on, in the pkg and anywhere the archive is unpacked, and no
   `standalone-text` deviation is needed. `package.sh` refuses a `c_rehash` that does not set them the
   way upstream's 3.5 does.
 - **libcrypto finds its tree from its own location** (`patches/0004-darwin-relocatable-dirs.patch`,

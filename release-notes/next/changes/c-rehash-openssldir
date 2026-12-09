@@ -1,0 +1,1 @@
+In the standalone tarball, c_rehash now rehashes the same certificate directory the libraries use.

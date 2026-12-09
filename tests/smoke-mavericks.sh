@@ -95,6 +95,20 @@ test_relocated_cli() {
     if grep -v -F "$U/openssl35-$V/" "$T/lib" > "$T/odd"; then complain "$l was loaded from outside $U: $(cat "$T/odd")"; fi
   done
   [ "$bad" -ne 0 ] || echo "  libssl and libcrypto loaded from $U/openssl35-$V"
+  # spec: build/package.sh c_rehash -- the archive's c_rehash takes OPENSSLDIR from its own tree's
+  #       openssl, so unpacked by its user it rehashes that tree's etc/ssl/certs, not the pkg's.
+  Q="$(cd "$U/openssl35-$V" && pwd -P)"
+  d="$("$O" version -d 2>&1 | sed -n 's/^OPENSSLDIR: "\(.*\)"$/\1/p')"
+  [ "$d" = "$Q/etc/ssl" ] || { complain "the unpacked openssl's OPENSSLDIR is '$d', not $Q/etc/ssl"; return 0; }
+  mkdir -p "$d/certs" || { complain "cannot create $d/certs"; return 0; }
+  "$O" req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=c_rehash-smoke \
+    -keyout "$T/cr.key" -out "$d/certs/smoke.pem" > "$T/cr.log" 2>&1 || { complain "cannot make a certificate: $(cat "$T/cr.log")"; return 0; }
+  (unset SSL_CERT_DIR OPENSSL; "$U/openssl35-$V/bin/c_rehash") > "$T/cr.log" 2>&1 \
+    || { complain "the unpacked c_rehash failed: $(cat "$T/cr.log")"; return 0; }
+  grep -qxF "Doing $d/certs" "$T/cr.log" || { complain "the unpacked c_rehash did not rehash $d/certs: $(cat "$T/cr.log")"; return 0; }
+  set -- "$d"/certs/*.0
+  [ -L "$1" ] || { complain "the unpacked c_rehash made no hash link in $d/certs: $(ls -l "$d/certs")"; return 0; }
+  echo "  c_rehash unpacked at $U rehashed its own $d/certs"
 }
 
 test_s_client() {

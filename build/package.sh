@@ -101,14 +101,31 @@ sa_root="$tmp/standalone"
 mkdir -p "$sa_root/${PFX%/*}" || die "cannot create $sa_root"
 cp -pR "$TREE" "$sa_root/$PFX" || die "cannot copy $TREE"
 # spec: SKILL.md "Standalone archive" -- a script in the archive finds its own files from its own
-#       location; upstream's c_rehash names its install prefix and OPENSSLDIR as literals.
+#       location; upstream's c_rehash names its install prefix and OPENSSLDIR as literals. The prefix
+#       becomes the script's own tree, and OPENSSLDIR is asked of that tree's openssl, so c_rehash
+#       uses whichever directory libcrypto settled on (patches/0004: the tree's own only when it
+#       passes libcrypto's ownership checks, else the compiled-in one).
 cr="$sa_root/$PFX/bin/c_rehash"
 [ -f "$cr" ] || die "the tree has no bin/c_rehash"
 [ "$(grep -c -x "my \$dir = \"/$PFX/etc/ssl\";" "$cr")" -eq 1 ] \
   && [ "$(grep -c -x "my \$prefix = \"/$PFX\";" "$cr")" -eq 1 ] \
   || die "bin/c_rehash does not set \$dir and \$prefix to /$PFX as upstream's 3.5 does; look at it again"
-awk -v d="my \$dir = \"/$PFX/etc/ssl\";" -v p="my \$prefix = \"/$PFX\";" '
-  $0 == d { print "use FindBin;"; print "my $prefix = \"$FindBin::RealBin/..\";"; print "my $dir = \"$prefix/etc/ssl\";"; next }
+CR_HEAD="$(cat << 'EOF'
+use FindBin;
+my $prefix = "$FindBin::RealBin/..";
+my $dir = do {
+    open(my $v, "-|", "$prefix/bin/openssl", "version", "-d")
+        or die "c_rehash: cannot run $prefix/bin/openssl: $!\n";
+    my $out = join("", <$v>);
+    close($v);
+    $out =~ /^OPENSSLDIR: "(.*)"$/m
+        or die "c_rehash: $prefix/bin/openssl version -d named no OPENSSLDIR\n";
+    $1;
+};
+EOF
+)"
+CR_HEAD="$CR_HEAD" awk -v d="my \$dir = \"/$PFX/etc/ssl\";" -v p="my \$prefix = \"/$PFX\";" '
+  $0 == d { print ENVIRON["CR_HEAD"]; next }
   $0 == p { next }
   { print }' "$cr" > "$cr.new" || die "cannot rewrite bin/c_rehash"
 mv "$cr.new" "$cr" && chmod 755 "$cr" || die "cannot rewrite bin/c_rehash"
@@ -128,7 +145,7 @@ sh "$SHIPYARD/stage_pkg_from_archive.sh" --repo "$MAVERICKS_ROOT" --requires ca-
 set --
 for a in $BUILT; do set -- "$@" --arch "$a"; done
 APP="$(sh "$SHIPYARD/build_updater.sh" --product "$P" --display-name "$NAME" \
-  --confirm-title "$NAME updated" --confirm-body "OpenSSL 3.5 in /$PFX was updated." \
+  --confirm-title "OpenSSL updated" --confirm-body "Programs will load the updated OpenSSL libraries the next time they start." \
   --pubkey "$MAVERICKS_ROOT/updater/ed25519_key.pub" --version "$V" \
   --clang22-pin "$MAVERICKS_ROOT/components/clang22" "$@" --generic-icon --out-dir "$tmp/updater")" \
   || die "build_updater.sh failed (above)"
