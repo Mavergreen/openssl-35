@@ -299,8 +299,20 @@ jobs:
         run: sh tests/smoke-mavericks.sh "$V"
       - name: A consumer links the installed tree and runs
         run: sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
-      - name: The keychain union and its Deny veto, through the installed tree
-        run: sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
+      - name: The keychain's anchors and the bundle together, through the installed tree
+        # spec: tests/trust-keychain-test.sh usage -- macOS 11 and later want a password for admin
+        #       trust writes, so here the test proves the read side and skips the writes; that one
+        #       skip passes, and the writes are proven in on-target's 10.9 guest.
+        run: |
+          rc=0
+          sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35 > "$RUNNER_TEMP/trust.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/trust.log"
+          case "$rc" in
+            0) ;;
+            77) grep -q '^trust-keychain-test: skipped: admin trust writes:' "$RUNNER_TEMP/trust.log" \
+                  || { echo "::error::trust-keychain-test skipped for a reason other than admin trust writes"; exit 1; } ;;
+            *) exit "$rc" ;;
+          esac
       - name: A relocated copy finds its own tree
         run: sh tests/relocation-test.sh /usr/local/mavergreen/openssl35
       - name: The openssl.cnf drop-in directory exists and is read
