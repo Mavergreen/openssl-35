@@ -1,0 +1,1 @@
+It trusts the certificates ca-certs provides and those in your Keychain, and refuses any certificate you've set to Never Trust.

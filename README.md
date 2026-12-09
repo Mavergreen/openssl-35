@@ -1,23 +1,25 @@
 # openssl-35
 
-**This README has not been read or edited by a human yet.** Until it has, this project cannot cut
-its first release.
+[OpenSSL](https://www.openssl.org/) 3.5 LTS for Mac OS X 10.9 Mavericks.
 
-OpenSSL 3.5 (an LTS line) for Mac OS X 10.9 Mavericks and later, built with the family's clang22
-and installed under `/usr/local/mavergreen/openssl35`.
+## How to use
 
-## Trust
+Given source code:
 
-- `OPENSSLDIR` is the product's own `etc/ssl/`, holding upstream's `openssl.cnf`. It is never
-  `/System/Library/OpenSSL`.
-- The pkg requires the family's `ca-certs` and links `etc/ssl/cert.pem` to its bundle. If ca-certs
-  is absent, default verification fails; `-CAfile` still works.
-- There is no keychain fallback: a root trusted only in the macOS keychain is not trusted here.
-- The source is verified against upstream's own `openssl-<version>.tar.gz.sha256` release asset;
-  a release without one fails the build.
+```sh
+cc -I/usr/local/mavergreen/openssl35/include \
+   -L/usr/local/mavergreen/openssl35/lib -Wl,-rpath,/usr/local/mavergreen/openssl35/lib \
+   myprogram.c -lssl -lcrypto
+```
 
-## Standalone archive limitation
+Or set `PKG_CONFIG_PATH` to `/usr/local/mavergreen/openssl35/lib/pkgconfig` and ask for `libssl libcrypto`.
 
-The standalone archive carries no `cert.pem`: set `SSL_CERT_FILE` or pass `-CAfile`. The module and
-engine directories are compiled in as absolute paths, so an archive unpacked outside the pkg prefix
-needs `OPENSSL_MODULES` set to load the legacy provider.
+## Certificates and configuration
+
+Trusted roots come from [ca-certs](https://github.com/Mavergreen/ca-certs) and the Keychain, with Never Trust honored.
+
+Updates replace `etc/ssl/openssl.cnf`, so don't edit it.
+Put your own settings in a `.cnf` file in `/usr/local/mavergreen/etc/openssl35/openssl.cnf.d/`.
+Start it with a `[section]` header.
+
+The standalone tarball works wherever you unpack it, in a folder only you (or root) can write to.

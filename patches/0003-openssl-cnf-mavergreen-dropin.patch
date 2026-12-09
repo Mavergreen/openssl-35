@@ -1,0 +1,12 @@
+--- a/apps/openssl.cnf
++++ b/apps/openssl.cnf
+@@ -388,3 +388,9 @@
+ # Certificate revocation
+ cmd = rr
+ oldcert = $insta::certout # insta.cert.pem
++
++# Mavergreen: this file is replaced on every update of this package. Put your own
++# settings in a .cnf file in /usr/local/mavergreen/etc/openssl35/openssl.cnf.d/,
++# which is read after this file, so start it with a [section] header. A section
++# you name again there adds to this file's, and a key you set again overrides it.
++.include /usr/local/mavergreen/etc/openssl35/openssl.cnf.d

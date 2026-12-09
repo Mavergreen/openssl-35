@@ -1,0 +1,353 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      local_release:
+        description: "Cut a -mavericks.(N+1) repackage of the current upstream"
+        type: boolean
+        default: false
+      reconcile:
+        description: "Set by the nightly reconcile backstop"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# platform: upstream's Makefile names its build tree by absolute path, and the on-target guest and
+#           modern-smoke run make test in the tree build hands them, so all three unpack it at one
+#           path every host can create; $RUNNER_TEMP is /home/runner/... on Linux, /Users/runner/... on macOS
+env:
+  MAVERICKS_BUILD_ROOT: /tmp/mm-build
+
+jobs:
+  ver:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.ver.outputs.full }}
+      publish: ${{ steps.ver.outputs.release }}
+      mode: ${{ steps.ver.outputs.mode }}
+      reuse: ${{ steps.same-tree.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: Mavergreen/shipyard/.github/actions/install@v1
+      - id: ver
+        env:
+          LOCAL_RELEASE: ${{ inputs.local_release }}
+          RECONCILE: ${{ inputs.reconcile }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # spec: SKILL.md "A release is a declared state, not an event" -- a reconcile=true dispatch
+          #       cuts the N+1 a local_release=true one would, then publishes only while
+          #       release-needed.sh still says PUBLISH; a human's local_release=true stays ungated
+          effective_local_release="$LOCAL_RELEASE"
+          [ "$RECONCILE" = true ] && effective_local_release=true
+          mode="$(LOCAL_RELEASE="$effective_local_release" sh "$SHIPYARD_SCRIPTS/release-mode.sh")"
+          full="$(sh "$SHIPYARD_SCRIPTS/release-version.sh" --product openssl35 --mode "$mode")"
+          [ -n "$full" ] || { echo "::error::release-version.sh derived no version"; exit 1; }
+          rel=yes
+          if [ "$mode" != local ] && git rev-parse -q --verify "refs/tags/$full" > /dev/null; then rel=no; fi
+          case "$GITHUB_EVENT_NAME" in
+            push) [ "$GITHUB_REF" = refs/heads/main ] || rel=no ;;
+            workflow_dispatch) : ;;
+            *) rel=no ;;
+          esac
+          if [ "$rel" = yes ] && [ "$RECONCILE" = true ]; then
+            digest="$(sh "$SHIPYARD_SCRIPTS/release-state.sh")"
+            answer="$(sh "$SHIPYARD_SCRIPTS/release-needed.sh" --digest "$digest" --version "$full")"
+            echo "release-needed: $answer"
+            [ "$answer" = PUBLISH ] || rel=no
+          fi
+          { echo "full=$full"; echo "release=$rel"; echo "mode=$mode"; } >> "$GITHUB_OUTPUT"
+          echo "version=$full publish=$rel mode=$mode"
+      - name: The release notes generate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.ver.outputs.full }}
+        run: |
+          sh "$SHIPYARD_SCRIPTS/release-notes.sh" --tag "$V" --version "$V" --product OpenSSL --line 3.5 \
+            --min-os 10.9.5 --out "$RUNNER_TEMP/RELEASE_NOTES.md"
+          cat "$RUNNER_TEMP/RELEASE_NOTES.md"
+      - name: Ingredient pins are well declared
+        run: sh "$SHIPYARD_SCRIPTS/check-ingredient-pins.sh"
+      - id: same-tree
+        uses: Mavergreen/shipyard/.github/actions/same-tree@v1
+        with:
+          publish: ${{ steps.ver.outputs.release }}
+          require-jobs: |
+            build
+            on-target
+
+  version-check:
+    needs: ver
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: Mavergreen/shipyard/.github/actions/install@v1
+      - name: Check the release version
+        env:
+          V: ${{ needs.ver.outputs.version }}
+          MODE: ${{ needs.ver.outputs.mode }}
+          PUBLISHING: ${{ needs.ver.outputs.publish }}
+        run: |
+          sh "$SHIPYARD_SCRIPTS/check-release-version.sh" --product openssl35 --version "$V" --sha "$GITHUB_SHA" \
+            --publishing "$PUBLISHING" --mode "$MODE"
+
+  conventions:
+    uses: Mavergreen/shipyard/.github/workflows/family-conventions.yml@v1
+
+  build:
+    needs: [ver, version-check]
+    if: needs.ver.outputs.reuse == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      V: ${{ needs.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: Mavergreen/shipyard/.github/actions/install@v1
+      - name: The base component's version comes from install@v1
+        run: |
+          [ -n "${SHIPYARD_VERSION:-}" ] \
+            || { echo "::error::install@v1 set no SHIPYARD_VERSION, which the base component in the pkg is versioned by"; exit 1; }
+          echo "SHIPYARD_VERSION=$SHIPYARD_VERSION"
+      - name: Pin the version the ver job derived, and stage the release out of tree
+        run: |
+          printf '%s\n' "$V" > VERSION
+          echo "DIST=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
+      - name: Record the pre-build tree
+        run: sh "$SHIPYARD_SCRIPTS/assert-tree-clean.sh" --record
+      - name: Build x86_64 and arm64 and merge them
+        run: sh build/build.sh
+      - name: The signing key is visible to a publishing run
+        if: needs.ver.outputs.publish == 'yes'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: printenv SPARKLE_PRIVATE_KEY | grep -q . || { echo "::error::SPARKLE_PRIVATE_KEY is not visible to this repo"; exit 1; }
+      - name: Package the archive, the pkg, the notes and the feed, and check their conformance
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ needs.ver.outputs.publish == 'yes' && secrets.SPARKLE_PRIVATE_KEY || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: sh build/package.sh
+      - name: The repo's tests, on the merged tree and the packaged release
+        run: sh "$SHIPYARD_SCRIPTS/run-repo-tests.sh"
+      - name: The feed is an upgrade on this line
+        if: needs.ver.outputs.publish == 'yes'
+        run: |
+          sh "$SHIPYARD_SCRIPTS/assert_appcast_upgradeable.sh" --appcast "$DIST/openssl35.xml" --version "$V" \
+            --upstream-glob '3.5.*'
+      - name: Pack each arch's build tree, with the source it was configured from
+        run: |
+          set -eu
+          for a in x86_64 arm64; do
+            tar -czf "$RUNNER_TEMP/build-$a.tar.gz" -C "$MAVERICKS_BUILD_ROOT" openssl35/src "openssl35/$a"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openssl35-dist
+          path: ${{ env.DIST }}/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openssl35-build-x86_64
+          path: ${{ runner.temp }}/build-x86_64.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openssl35-build-arm64
+          path: ${{ runner.temp }}/build-arm64.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: The build must not have written into the source tree
+        run: sh "$SHIPYARD_SCRIPTS/assert-tree-clean.sh"
+
+  on-target:
+    needs: [ver, build]
+    if: >-
+      needs.ver.outputs.reuse == '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: Mavergreen/shipyard/.github/actions/install@v1
+      - uses: actions/download-artifact@v8
+        with: { name: openssl35-dist, path: dist }
+      - uses: actions/download-artifact@v8
+        with: { name: openssl35-build-x86_64, path: .ci }
+      - name: The pinned longboat, clang22, make and ca-certs pkgs, and shipyard, for the guest
+        run: |
+          set -eu
+          d=.ci/pkgs; mkdir -p "$d"
+          pin() { tr -d '[:space:]' < "components/$1/version"; }
+          lb="$(pin longboat)"; cl="$(pin clang22)"; mk="$(pin make)"; ca="$(pin ca-certs)"
+          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" longboat "$lb" "longboat-$lb.pkg" "$d"
+          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" clang-22 "$cl" "mavericks-clang-22-native-$cl.pkg" "$d"
+          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" make "$mk" "make-$mk.pkg" "$d"
+          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" ca-certs "$ca" "ca-certs-$ca.pkg" "$d"
+          cp -R "$(dirname "$SHIPYARD_SCRIPTS")" .ci/shipyard
+      - name: On Mac OS X 10.9, upstream's make test on the x86_64 build, then the pkg installed and smoked
+        uses: Mavergreen/mavericks-vm@v1
+        env:
+          OPENSSL35_VERSION: ${{ needs.ver.outputs.version }}
+          SHIPYARD_SCRIPTS: ${{ github.workspace }}/.ci/shipyard/scripts
+        with:
+          image-key: ${{ secrets.MAVERICKS_VM_KEY }}
+          envs: OPENSSL35_VERSION SHIPYARD_SCRIPTS MAVERICKS_BUILD_ROOT
+          cpu: '4'
+          mem: '8192'
+          copyback: false
+          sync-time: true
+          debug-on-error: true
+          run: |
+            sw_vers
+            sudo -n true || { echo "the guest's user cannot sudo without a password, and installer needs root"; exit 1; }
+            lb="$(tr -d '[:space:]' < components/longboat/version)"
+            cl="$(tr -d '[:space:]' < components/clang22/version)"
+            mk="$(tr -d '[:space:]' < components/make/version)"
+            ca="$(tr -d '[:space:]' < components/ca-certs/version)"
+            sudo installer -pkg ".ci/pkgs/longboat-$lb.pkg" -target /
+            sudo /usr/local/mavergreen/longboat/bin/longboat sdk install 10.9
+            sudo installer -pkg ".ci/pkgs/mavericks-clang-22-native-$cl.pkg" -target /
+            sudo installer -pkg ".ci/pkgs/make-$mk.pkg" -target /
+            sudo installer -pkg ".ci/pkgs/ca-certs-$ca.pkg" -target /
+            sh "$SHIPYARD_SCRIPTS/fetch_clang22.sh" "$PWD/components/clang22"
+            sh "$SHIPYARD_SCRIPTS/fetch_sdk.sh" --arch x86_64
+            mkdir -p "$MAVERICKS_BUILD_ROOT"
+            tar -xzf .ci/build-x86_64.tar.gz -C "$MAVERICKS_BUILD_ROOT"
+            # platform: the guest has no Command Line Tools, so its nm, otool, lipo and strings are
+            #           stubs that fail; anything upstream's tests reach for gets clang22's instead.
+            I=/usr/local/mavergreen/clang22/bin
+            export NM="$I/llvm-nm" OTOOL="$I/llvm-otool" LIPO="$I/llvm-lipo" STRINGS="$I/llvm-strings"
+            /usr/local/mavergreen/bin/make -C "$MAVERICKS_BUILD_ROOT/openssl35/x86_64" test HARNESS_JOBS=4
+            sudo installer -pkg "dist/openssl35-$OPENSSL35_VERSION.pkg" -target /
+            sh tests/smoke-mavericks.sh "$OPENSSL35_VERSION"
+            sh tests/default-trust-test.sh /usr/local/mavergreen/openssl35
+            sh tests/config-dropin-test.sh /usr/local/mavergreen/openssl35
+            sh tests/relocation-test.sh /usr/local/mavergreen/openssl35
+            [ -d /usr/local/mavergreen/etc/openssl35/openssl.cnf.d ] || { echo "the pkg's postinstall left no openssl.cnf.d"; exit 1; }
+            sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
+            sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
+
+  modern-smoke:
+    needs: [ver, build]
+    if: needs.ver.outputs.publish == 'yes'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      V: ${{ needs.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: Mavergreen/shipyard/.github/actions/install@v1
+      - name: This runner is Apple Silicon
+        run: |
+          got="$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)"
+          [ "$got" = 1 ] || { echo "::error::hw.optional.arm64 is $got: this runner cannot run the arm64 slice"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with: { name: openssl35-dist, path: dist }
+      - uses: actions/download-artifact@v8
+        with: { name: openssl35-build-arm64, path: "${{ runner.temp }}/in" }
+      - name: The pinned make and ca-certs
+        run: |
+          set -eu
+          d="$RUNNER_TEMP/pkgs"; mkdir -p "$d"
+          mk="$(tr -d '[:space:]' < components/make/version)"
+          ca="$(tr -d '[:space:]' < components/ca-certs/version)"
+          mpkg="$(sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" make "$mk" "make-$mk.pkg" "$d")"
+          cpkg="$(sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" ca-certs "$ca" "ca-certs-$ca.pkg" "$d")"
+          sudo installer -pkg "$mpkg" -target /
+          sudo installer -pkg "$cpkg" -target /
+      - name: The pinned clang22 and the arm64 SDK, before any test asks for them
+        run: |
+          sh "$SHIPYARD_SCRIPTS/fetch_clang22.sh" components/clang22
+          sh "$SHIPYARD_SCRIPTS/fetch_sdk.sh" --arch arm64
+      - name: Upstream's make test on the arm64 build
+        run: |
+          set -eu
+          mkdir -p "$MAVERICKS_BUILD_ROOT"
+          tar -xzf "$RUNNER_TEMP/in/build-arm64.tar.gz" -C "$MAVERICKS_BUILD_ROOT"
+          /usr/local/mavergreen/bin/make -C "$MAVERICKS_BUILD_ROOT/openssl35/arm64" test HARNESS_JOBS=3
+      - name: Install the pkg
+        run: sudo installer -pkg "dist/openssl35-$V.pkg" -target /
+      - name: Smoke the installed pkg and the unpacked archive
+        run: sh tests/smoke-mavericks.sh "$V"
+      - name: A consumer links the installed tree and runs
+        run: sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
+      - name: The keychain union and its Deny veto, through the installed tree
+        run: sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
+      - name: A relocated copy finds its own tree
+        run: sh tests/relocation-test.sh /usr/local/mavergreen/openssl35
+      - name: The openssl.cnf drop-in directory exists and is read
+        run: |
+          sh tests/config-dropin-test.sh /usr/local/mavergreen/openssl35
+          [ -d /usr/local/mavergreen/etc/openssl35/openssl.cnf.d ] || { echo "the pkg's postinstall left no openssl.cnf.d"; exit 1; }
+
+  scan:
+    needs: [ver, build]
+    if: always() && needs.ver.outputs.publish == 'yes'
+    permissions:
+      actions: read
+      contents: read
+    uses: Mavergreen/shipyard/.github/workflows/scan-for-key.yml@v1
+    with:
+      artifact: openssl35-dist
+    secrets:
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+
+  publish:
+    needs: [ver, version-check, build, on-target, modern-smoke, scan]
+    if: needs.ver.outputs.publish == 'yes'
+    permissions:
+      contents: write
+    uses: Mavergreen/shipyard/.github/workflows/publish-release.yml@v1
+    with:
+      version: ${{ needs.ver.outputs.version }}
+      product: openssl35
+      release-mode: ${{ needs.ver.outputs.mode }}
+      artifact: openssl35-dist
+
+  retry:
+    needs: [ver, publish]
+    if: always() && needs.publish.result == 'failure'
+    permissions:
+      contents: read
+      actions: write
+    uses: Mavergreen/shipyard/.github/workflows/retry-release.yml@v1
+    with:
+      version: ${{ needs.ver.outputs.version }}
+
+  required:
+    name: required (release)
+    if: always()
+    needs: [ver, version-check, conventions, build, on-target, modern-smoke, scan, publish, retry]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Mavergreen/shipyard/.github/actions/required-gate@v1
+        with:
+          needs: ${{ toJSON(needs) }}
