@@ -11,17 +11,17 @@
 #          own, the copy's openssl makes a throwaway root, an intermediate and a server certificate,
 #          and serves the last two from a local `openssl s_server`. Trust settings go in the admin
 #          domain with `security add-trusted-cert -d` (scripted user-domain writes wedge
-#          SecurityAgent); on macOS 11 and later, which refuse that without a user, the
-#          com.apple.trust-settings.admin right is set to allow for the run and put back after.
+#          SecurityAgent). macOS 11 and later want a password for admin trust writes, so there it
+#          writes nothing and needs no root: it proves only that a system anchor verifies with no
+#          bundle, that -no-CAstore drops it, and that SSL_CERT_FILE's bundle and the keychain's
+#          anchors work together, then skips (77) with a reason naming admin trust writes.
 #          Every `security` write runs as root under a watchdog that is root too, so a macOS that
 #          prompts fails fast instead of hanging; a signal waits for the write in flight to end
 #          (at most the watchdog). On EXIT, INT, TERM and HUP it removes every trust setting and
 #          certificate it added, by the fingerprints it recorded, then checks that none is left and
 #          that the admin domain's settings are as it found them; anything left over is named, with
-#          the command that removes it, and the test exits nonzero. If the right cannot be put
-#          back, its saved definition is kept outside the scratch directory, the command that
-#          restores it is printed, and the test exits nonzero.
-#          It proves, each against a baseline that fails without the keychain:
+#          the command that removes it, and the test exits nonzero.
+#          On Mac OS X 10.x it proves, each against a baseline that fails without the keychain:
 #            a TrustAsRoot intermediate anchors without -partial_chain;
 #            a keychain-only root verifies (verify and s_client, SSL_CERT_FILE naming no file);
 #            SSL_CERT_FILE naming another bundle keeps the keychain's anchors;
@@ -53,12 +53,15 @@ eval "$ENVSH"
 TREE_ARCHES="$("$LIPO" -archs "$P/bin/openssl")" || fail "$LIPO cannot read $P/bin/openssl"
 TREE_ARCHES="$(echo $TREE_ARCHES)"
 case " $TREE_ARCHES " in *" $HA "*) ;; *) skip "this $HA host executes none of the tree's arches ($TREE_ARCHES)" ;; esac
+# spec: ca-certs docs/TRUST-POLICY.md #10 -- from macOS 11 (Darwin 20) an unattended admin trust
+#       change needs a password, which a test never gives.
+MODERN=""; [ "$(uname -r | cut -d. -f1)" -lt 20 ] || MODERN=1
 # platform: admin-domain trust settings need root; a test never asks for a password.
-sudo -n true 2> /dev/null || skip "it needs root through sudo -n, and sudo -n is refused here"
+[ -n "$MODERN" ] || sudo -n true 2> /dev/null || skip "it needs root through sudo -n, and sudo -n is refused here"
 
 KC=/Library/Keychains/System.keychain
 T="$(mktemp -d "${TMPDIR:-/tmp}/trust-keychain-test.XXXXXX")"; T="$(cd "$T" && pwd -P)"
-added=""; server=""; authz=""; restored=""; stamp="$(date +%Y%m%d%H%M%S).$$"
+added=""; server=""; restored=""; stamp="$(date +%Y%m%d%H%M%S).$$"
 # platform: a `security` write that asks for a user would hang a CI job; give each one this long
 #           (TRUST_KEYCHAIN_WATCHDOG seconds, test-only; default 60).
 WATCHDOG="${TRUST_KEYCHAIN_WATCHDOG:-60}"
@@ -77,8 +80,8 @@ exit $r'
 # platform: the write runs in the foreground, and a shell runs a signal's trap only once its
 #           foreground child has exited, so on_exit never starts while a write is in flight: a TERM
 #           or HUP waits at most $WATCHDOG seconds, and no write can land after restore's check.
-watch() { # security-args...: one `security` write as root, killed after $WATCHDOG s; stdin is $W_IN
-  sudo -n /bin/sh -c "$WATCH_SH" sh "$WATCHDOG" security "$@" < "${W_IN:-/dev/null}"
+watch() { # security-args...: one `security` write as root, killed after $WATCHDOG s
+  sudo -n /bin/sh -c "$WATCH_SH" sh "$WATCHDOG" security "$@" < /dev/null
 }
 # spec: tests/trust-keychain-test.sh usage -- what undoing a leftover by hand needs is kept outside
 #       $T, which on_exit removes.
@@ -121,19 +124,6 @@ restore() {
     if [ "$bad" -eq 0 ] && ! cmp -s "$T/ts-before" "$T/ts-after"; then
       echo "LEFT OVER: the admin domain's trust settings differ from before the run:"
       diff "$T/ts-before" "$T/ts-after" || :
-      bad=1
-    fi
-  fi
-  if [ -n "$authz" ]; then
-    W_IN="$T/authz.plist"
-    if watch authorizationdb write com.apple.trust-settings.admin > /dev/null 2>&1; then
-      W_IN=""; authz=""
-    else
-      W_IN=""
-      keepdir; cp "$T/authz.plist" "$keep/authz.plist" || echo "           (and it could not be saved to $keep)"
-      echo "LEFT OVER: com.apple.trust-settings.admin is still 'allow', so any process can change admin"
-      echo "           trust settings. Its saved definition is $keep/authz.plist; put it back with:"
-      echo "           sudo security authorizationdb write com.apple.trust-settings.admin < $keep/authz.plist"
       bad=1
     fi
   fi
@@ -207,15 +197,6 @@ for c in root inter leaf; do
 done
 security dump-trust-settings -d > "$T/ts-before" 2>&1 || :
 
-if [ "$(uname -r | cut -d. -f1)" -ge 20 ]; then
-  # platform: macOS 11 and later refuse admin trust settings without a user at the screen, even as
-  #           root, unless this right allows them; it is put back on EXIT.
-  security authorizationdb read com.apple.trust-settings.admin > "$T/authz.plist" 2> /dev/null \
-    || fail "cannot read the com.apple.trust-settings.admin right"
-  authz=1
-  watch authorizationdb write com.apple.trust-settings.admin allow > /dev/null 2>&1 \
-    || fail "cannot allow com.apple.trust-settings.admin for the run (refused, or no answer in ${WATCHDOG}s)"
-fi
 trust() { # result cert
   case " $added " in *" $2 "*) ;; *) added="$added $2" ;; esac
   watch add-trusted-cert -d -r "$1" -k "$KC" "$T/$2.pem" > "$T/log" 2>&1 \
@@ -245,7 +226,7 @@ cli() {
 ok() { echo "ok: $1"; }
 want_ok() { # what
   # platform: 10.9's grep reads \| in a basic regex as a literal |, so alternation is -E.
-  grep -Eq 'leaf\.pem: OK$|Verify return code: 0 \(ok\)' "$T/out" || fail "$1: $(cat "$T/out")"
+  grep -Eq '\.pem: OK$|Verify return code: 0 \(ok\)' "$T/out" || fail "$1: $(cat "$T/out")"
   ok "$1"
 }
 want_err() { # what pattern
@@ -256,6 +237,28 @@ want_err() { # what pattern
 export SSL_CERT_FILE="$T/ca-certs-absent.pem"
 if vfy; then fail "with no bundle and nothing in the keychain, the chain verified: $(cat "$T/out")"; fi
 want_err "baseline: nothing in the keychain, no bundle: verify fails" '^error 20 at 1 depth'
+
+if [ -n "$MODERN" ]; then
+  # spec: tests/trust-keychain-test.sh usage -- with no admin writes, what remains provable is the
+  #       read side: macOS's own anchors reach libcrypto, and the bundle still joins them.
+  SR=/System/Library/Keychains/SystemRootCertificates.keychain
+  security find-certificate -a -c "Apple Root CA" -p "$SR" > "$T/sysall.pem" 2> "$T/log" \
+    || fail "cannot read Apple Root CA from $SR: $(cat "$T/log")"
+  awk '{ print } /^-----END CERTIFICATE-----/ { exit }' "$T/sysall.pem" > "$T/sys.pem"
+  grep -q '^-----END CERTIFICATE-----' "$T/sys.pem" || fail "$SR holds no Apple Root CA"
+  "$O" verify "$T/sys.pem" > "$T/out" 2>&1 || fail "a system anchor did not verify with no bundle: $(cat "$T/out")"
+  want_ok "a system anchor (Apple Root CA) verifies with no bundle"
+  if "$O" verify -CAfile "$T/other.pem" -no-CApath -no-CAstore "$T/sys.pem" > "$T/out" 2>&1; then
+    fail "verify -CAfile X -no-CApath -no-CAstore used the keychain's anchors: $(cat "$T/out")"
+  fi
+  want_err "verify -CAfile X -no-CApath -no-CAstore gets no keychain anchors" '^error 18 at 0 depth'
+  export SSL_CERT_FILE="$T/root.pem"
+  vfy || fail "the root in SSL_CERT_FILE did not verify: $(cat "$T/out")"
+  want_ok "SSL_CERT_FILE's bundle verifies its own chain"
+  "$O" verify "$T/sys.pem" > "$T/out" 2>&1 || fail "SSL_CERT_FILE naming a bundle dropped the keychain's anchors: $(cat "$T/out")"
+  want_ok "SSL_CERT_FILE naming a bundle keeps the keychain's anchors"
+  skip "admin trust writes: macOS $(sw_vers -productVersion) wants a password for them, so TrustAsRoot, keychain-only roots and the Deny veto are proven in the 10.9 guest"
+fi
 
 trust trustAsRoot inter
 "$O" verify "$T/leaf.pem" > "$T/out" 2>&1 || fail "a TrustAsRoot intermediate did not anchor the leaf without -partial_chain: $(cat "$T/out")"
