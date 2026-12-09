@@ -14,7 +14,9 @@
 #          (crypto/buildinf.h) is regenerated with $CC, $SDKROOT, $CLANG22 and $MAVERICKS_BUILD_ROOT
 #          in place of their values; a path that survives, or a make that regenerates the file,
 #          fails the build.
-#          The extracted source gets every patches/*.patch, through shipyard's apply_patches.sh,
+#          It builds from OPENSSL_SRC when that names an unpacked source (build.sh extracts one for
+#          every slice), else from one build/fetch-source.sh extracts afresh.
+#          The source gets every patches/*.patch, through shipyard's apply_patches.sh,
 #          before Configure; libcrypto links Security and CoreFoundation for the keychain union those
 #          patches add (LDLIBS), and every image is linked -dead_strip_dylibs so that only libcrypto,
 #          the one that calls them, loads them.
@@ -52,7 +54,15 @@ CFLAGS="$CFLAGS -O3"; export CFLAGS
 SOURCE_DATE_EPOCH="$(sh "$SHIPYARD/source-date-epoch.sh")" || die "no SOURCE_DATE_EPOCH (see above)"
 export SOURCE_DATE_EPOCH
 
-SRC="$(sh "$SELF/fetch-source.sh" "$ARCH")" || die "no verified OpenSSL source (see above)"
+# spec: release.yml on-target -- build.sh extracts and patches the source once and hands it to every
+#       slice in OPENSSL_SRC: a slice that re-extracted it would leave an earlier slice's build tree
+#       older than its source, and make there would reconfigure. Alone, a slice fetches its own.
+if [ -n "${OPENSSL_SRC:-}" ]; then
+  [ -f "$OPENSSL_SRC/Configure" ] || die "OPENSSL_SRC=$OPENSSL_SRC holds no Configure"
+  SRC="$(cd "$OPENSSL_SRC" && pwd)"
+else
+  SRC="$(sh "$SELF/fetch-source.sh")" || die "no verified OpenSSL source (see above)"
+fi
 sh "$SHIPYARD/apply_patches.sh" "$SRC" "$MAVERICKS_ROOT/patches" >&2 || die "the patches do not apply to $SRC (see above)"
 # spec: INGREDIENTS.md "Patches to OpenSSL" -- libcrypto reads the keychain through Security and
 #       CoreFoundation. LDLIBS reaches every link, the static libcrypto's test programs included,

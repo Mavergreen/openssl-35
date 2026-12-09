@@ -24,8 +24,8 @@ mkdir -p "$rel"
 good="$(sha "$rel/openssl-$V.tar.gz")"
 
 run() { OPENSSL_RELEASES="file://$T/rel/openssl/openssl/releases/download" \
-  MAVERICKS_BUILD_ROOT="$T/mbr" sh "$repo/build/fetch-source.sh" "${1:-x86_64}"; }
-src="$T/mbr/openssl35/src-x86_64"
+  MAVERICKS_BUILD_ROOT="$T/mbr" sh "$repo/build/fetch-source.sh"; }
+src="$T/mbr/openssl35/src"
 
 test_good_checksum_extracts() {
   printf '%s  openssl-%s.tar.gz\n' "$good" "$V" > "$rel/openssl-$V.tar.gz.sha256"
@@ -59,23 +59,6 @@ test_reextracts_fresh() {
   [ -f "$out/x.c" ] || fail "the second run did not extract"
 }
 
-# spec: release.yml on-target -- the guest runs make test in the x86_64 build tree, packed with its
-#       source; were the source shared, the arm64 slice's fresh extract and patch would leave files
-#       newer than x86_64's configdata.pm, and make would reconfigure and stop.
-test_each_arch_its_own_tree() {
-  rm -rf "$T/mbr"
-  printf '%s\n' "$good" > "$rel/openssl-$V.tar.gz.sha256"
-  a="$(run x86_64 2>"$T/err")" || { cat "$T/err"; fail "the x86_64 extract was refused"; }
-  touch "$a/kept"
-  b="$(run arm64 2>"$T/err")" || { cat "$T/err"; fail "the arm64 extract was refused"; }
-  [ "$b" = "$T/mbr/openssl35/src-arm64/openssl-$V" ] || fail "arm64 printed '$b'"
-  [ -e "$a/kept" ] || fail "extracting arm64's source replaced x86_64's"
-}
-
-test_arch_required() {
-  if MAVERICKS_BUILD_ROOT="$T/mbr" sh "$repo/build/fetch-source.sh" >/dev/null 2>&1; then fail "no ARCH was accepted"; fi
-}
-
 test_version_from_file() {
   if grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' "$R/build/fetch-source.sh"; then fail "build/fetch-source.sh holds a version literal"; fi
   grep -q UPSTREAM_VERSION "$R/build/fetch-source.sh" || fail "build/fetch-source.sh does not read UPSTREAM_VERSION"
@@ -85,7 +68,5 @@ test_good_checksum_extracts
 test_bad_checksum_refuses
 test_missing_sha256_refuses
 test_reextracts_fresh
-test_each_arch_its_own_tree
-test_arch_required
 test_version_from_file
 echo "source-test: ok"

@@ -56,8 +56,10 @@ rm -rf "$out" "$stamp" || die "cannot remove the previous $out and $stamp"
 
 sh "$SHIPYARD/assert-tree-clean.sh" --record >&2 || die "cannot record the source tree before the build"
 
-# platform: each slice has its own source tree ($work/src-ARCH), but each make already uses every
-#           CPU, so the slices run one at a time.
+# spec: build/build-slice.sh OPENSSL_SRC -- the source is extracted once, and each slice builds
+#       from it in turn (the first patches it; the rest find it patched and leave it be).
+OPENSSL_SRC="$(sh "$SELF/fetch-source.sh")" || die "no verified OpenSSL source (see above)"
+export OPENSSL_SRC
 for a in $BUILT; do
   root="$(sh "$SELF/build-slice.sh" "$a")" || die "the $a slice failed (see above)"
   [ "$root" = "$work/install-$a" ] || die "build-slice.sh $a printed '$root', not $work/install-$a"

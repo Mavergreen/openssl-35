@@ -166,7 +166,7 @@ test_configure_line() {
   has configure "SOURCE_DATE_EPOCH=1700000000"
   has configure "pwd=$MBR/openssl35/x86_64"
   has cc-env "--sh --arch x86_64 $repo/components/clang22"
-  grep -q "^$MBR/openssl35/src-x86_64/openssl-$V/Configure " "$LOG/perl" || fail "Configure was not run by \$PERL out of tree"
+  grep -q "^$MBR/openssl35/src/openssl-$V/Configure " "$LOG/perl" || fail "Configure was not run by \$PERL out of tree"
 }
 
 test_arm64_target() {
@@ -174,6 +174,24 @@ test_arm64_target() {
   grep -q '^args=darwin64-arm64-cc shared ' "$LOG/configure" || { cat "$LOG/configure"; fail "arm64 was not configured as darwin64-arm64-cc"; }
   has cc-env "--sh --arch arm64 $repo/components/clang22"
   has configure "pwd=$MBR/openssl35/arm64"
+}
+
+# spec: release.yml on-target -- the guest runs make test in the x86_64 build tree, packed with the
+#       source; a later slice that re-extracted or re-patched that source would leave it newer than
+#       x86_64's configdata.pm, and make would reconfigure and stop.
+test_given_source_untouched() {
+  build x86_64
+  s="$MBR/openssl35/src/openssl-$V"
+  touch -t 200001010000 "$s/PATCHED" "$s/Configure"
+  rm -rf "$LOG"/*
+  out="$(PATH="$PATH" SHIPYARD_SCRIPTS="$ship" OPENSSL_RELEASES="file://$T/nonexistent" OPENSSL_SRC="$s" \
+    MAVERICKS_BUILD_ROOT="$MBR" SOURCE_DATE_EPOCH=1700000000 MAKE="$T/stubbin/make" PERL="$T/stubbin/perl" \
+    BUILD_SLICE_FAMILY_MAKE="$T/nonexistent" sh "$repo/build/build-slice.sh" arm64 2>"$T/err")" \
+    || { cat "$T/err"; fail "build-slice.sh arm64 with OPENSSL_SRC failed"; }
+  has configure "patched=yes"
+  grep -q "^$s/Configure " "$LOG/perl" || fail "Configure was not run from OPENSSL_SRC"
+  touch -t 200101010000 "$T/ref"
+  [ -z "$(find "$s/PATCHED" "$s/Configure" -newer "$T/ref")" ] || fail "a slice given OPENSSL_SRC re-extracted or re-patched it"
 }
 
 test_patch_refused() {
@@ -284,6 +302,7 @@ test_buildinf_unknown_path_fails() {
 
 test_configure_line
 test_arm64_target
+test_given_source_untouched
 test_patch_refused
 test_unknown_arch
 test_hostile_path
