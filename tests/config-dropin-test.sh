@@ -67,9 +67,7 @@ OPENSSL_CONF="$CNF"; export OPENSSL_CONF
 unset SSL_CERT_FILE SSL_CERT_DIR || :
 O="$C/bin/openssl"
 
-# country LABEL: prints the country of a request made with the copy's openssl; returns 1 (and
-# prints why to stderr) when it cannot, so the caller fails outside the substitution.
-country() {
+country() { # LABEL: the copy's request country; 1 (why on stderr) when it cannot, so callers fail outside $()
   "$O" req -new -batch -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$T/k.pem" -out "$T/r.pem" > "$T/log" 2>&1 \
     || { echo "FAIL: $1: openssl req failed: $(cat "$T/log")" >&2; return 1; }
   "$O" req -in "$T/r.pem" -noout -subject -nameopt multiline > "$T/subj" 2>&1 \
@@ -92,10 +90,11 @@ want_country "drop-in present" ZZ
 echo "ok: a drop-in re-opening [req_distinguished_name] changes what openssl reads (AU -> ZZ)"
 rm -rf "$D"
 
-# The standalone archive has no install step, so nothing creates the directory for it: a program that
-# loads the config through libcrypto (OPENSSL_init_crypto with OPENSSL_INIT_LOAD_CONFIG, which is also
-# the automatic load) must still get success and an empty error queue (conf_mod.c's
-# CONF_modules_load_file_ex sets an error mark and pops it on success).
+# spec: patches/0003-openssl-cnf-mavergreen-dropin.patch -- the standalone archive has no install
+#       step, so nothing creates the drop-in directory for it: a program that loads the config through
+#       libcrypto (OPENSSL_init_crypto with OPENSSL_INIT_LOAD_CONFIG, which is also the automatic load)
+#       must still get success and an empty error queue (conf_mod.c's CONF_modules_load_file_ex sets
+#       an error mark and pops it on success).
 ENVSH="$(sh "$SHIPYARD/cc-env.sh" --sh --arch "$HA" "$R/components/clang22")" || fail "cc-env.sh gave no $HA environment"
 eval "$ENVSH"
 "$CC" $CFLAGS -I"$P/include" "$R/tests/fixtures/config-dropin-driver.c" $LDFLAGS -L"$C/lib" -lcrypto -Wl,-rpath,"$C/lib" -o "$T/driver" > "$T/log" 2>&1 \

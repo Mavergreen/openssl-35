@@ -165,7 +165,6 @@ test_postinstall_makes_dropin() {
   sh "$SHIPYARD/pkg_read.sh" payload "$T/x" dev.mavergreen.base "$Z" > /dev/null || { complain "pkg_read.sh cannot unpack dev.mavergreen.base"; return 0; }
   sh "$SHIPYARD/pkg_read.sh" payload "$T/x" "$ID" "$Z" > /dev/null || { complain "pkg_read.sh cannot unpack $ID"; return 0; }
   post=""
-  # the component is picked by the identifier in its PackageInfo, never by name or content
   for pi in "$T"/x/PackageInfo "$T"/x/*/PackageInfo; do
     [ -f "$pi" ] && grep -q "identifier=.$ID[\"']" "$pi" && [ -f "${pi%/PackageInfo}/Scripts/postinstall" ] \
       && post="${pi%/PackageInfo}/Scripts/postinstall"

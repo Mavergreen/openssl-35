@@ -47,7 +47,8 @@ CA=/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt
 T="$(mktemp -d "${TMPDIR:-/tmp}/relocation-test.XXXXXX")"; trap 'rm -rf "$T"' EXIT; T="$(cd "$T" && pwd -P)"
 
 [ -f "$P/lib/libcrypto.3.dylib" ] || fail "$P has no lib/libcrypto.3.dylib"
-# The compiled-in directories are bare strings in libcrypto (OPENSSLDIR, MODULESDIR, ENGINESDIR).
+# spec: patches/0004-darwin-relocatable-dirs.patch -- the compiled-in directories are bare strings in
+#       libcrypto (OPENSSLDIR, MODULESDIR, ENGINESDIR).
 LC_ALL=C tr -c '[:print:]' '\n' < "$P/lib/libcrypto.3.dylib" > "$T/strings"
 for d in etc/ssl lib/ossl-modules lib/engines-3; do
   grep -x -F "$HOME_PFX/$d" "$T/strings" > /dev/null || fail "libcrypto has no compiled-in $HOME_PFX/$d"
@@ -75,19 +76,18 @@ C="$T/copy/openssl35"
 mkdir -p "$C" || fail "cannot create $C"
 for d in bin lib etc; do cp -R "$P/$d" "$C/$d" || fail "cannot copy $P/$d"; done
 rm -f "$C/etc/ssl/cert.pem"
-# What a user gets from the archive (root:wheel, 755 and 644) unpacked by themselves: their own, and
-# writable by no one else. A dev tree built under umask 002 would otherwise fail libcrypto's check.
+# spec: patches/0004-darwin-relocatable-dirs.patch -- what a user gets from the archive (root:wheel, 755 and
+#       644) unpacked by themselves: their own, and writable by no one else. A dev tree built under
+#       umask 002 would otherwise fail libcrypto's check.
 chmod -R go-w "$C" || fail "cannot chmod $C"
 [ -f "$C/etc/ssl/openssl.cnf" ] || fail "the tree has no etc/ssl/openssl.cnf"
 [ -f "$C/lib/ossl-modules/legacy.dylib" ] || fail "the tree has no lib/ossl-modules/legacy.dylib"
 ln -s "$C" "$T/link" || fail "cannot link $T/link"
 O="$C/bin/openssl"
 
-# The driver, built once against the copy; each case runs it with the libcrypto it wants found by rpath.
 "$CC" $CFLAGS -I"$P/include" "$R/tests/fixtures/relocation-driver.c" $LDFLAGS -L"$C/lib" -lcrypto -Wl,-rpath,"$C/lib" -o "$T/driver" > "$T/log" 2>&1 \
   || fail "relocation-driver.c does not build against the tree: $(cat "$T/log")"
-# A driver per libcrypto.3.dylib location: same object, other rpath.
-build_driver() { # NAME LIBDIR
+build_driver() { # NAME LIBDIR: the same driver, with another rpath
   "$CC" $CFLAGS -I"$P/include" "$R/tests/fixtures/relocation-driver.c" $LDFLAGS -L"$C/lib" -lcrypto -Wl,-rpath,"$2" -o "$T/$1" > "$T/log" 2>&1 \
     || fail "relocation-driver.c does not build for $1: $(cat "$T/log")"
 }
@@ -98,7 +98,6 @@ expect() { # LABEL NAME WANT
 }
 run_driver() { "$1" > "$T/out" 2>&1 || { cat "$T/out"; fail "$2: the driver failed"; }; }
 
-# --- the copy at its scratch path ---
 run_driver "$T/driver" "the copy"
 expect "the copy" dir "$C/etc/ssl"
 expect "the copy" modules "$C/lib/ossl-modules"
@@ -123,8 +122,9 @@ expect "the copy with a ct_log_list.cnf" ctlog 1
 rm -f "$C/etc/ssl/ct_log_list.cnf"
 echo "ok: the default CT log list is the copy's etc/ssl/ct_log_list.cnf"
 
-# A normal `tar -xzf` of the tree by a user, under any umask, still passes libcrypto's ownership and
-# permission checks: the archive's modes are 755 and 644, and extracted by a user it is theirs.
+# spec: patches/0004-darwin-relocatable-dirs.patch -- a normal `tar -xzf` of the tree by a user, under any
+#       umask, still passes libcrypto's ownership and permission checks: the archive's modes are 755
+#       and 644, and extracted by a user it is theirs.
 tar -czf "$T/tree.tar.gz" -C "$T/copy" openssl35 || fail "cannot tar the copy"
 for um in 022 002 077; do
   X="$T/untar-$um"; mkdir "$X" || fail "cannot create $X"
@@ -134,8 +134,8 @@ for um in 022 002 077; do
 done
 echo "ok: the tree unpacked by tar -xzf (umask 022, 002, 077) finds itself"
 
-# The tree at its own prefix, when that is the home prefix (CI runs this on the installed pkg): the
-# derived directories are the compiled-in ones.
+# spec: patches/0004-darwin-relocatable-dirs.patch -- the tree at its own prefix, when that is the home
+#       prefix (CI runs this on the installed pkg): the derived directories are the compiled-in ones.
 if [ "$P" = "$HOME_PFX" ]; then
   build_driver driver-home "$P/lib"
   home_only=1
@@ -148,7 +148,6 @@ want="$(printf 'OPENSSLDIR: "%s/etc/ssl"\nENGINESDIR: "%s/lib/engines-3"\nMODULE
 [ "$(cat "$T/out")" = "OPENSSLDIR: \"$C/etc/ssl\"" ] || fail "through a symlink to the copy, openssl version -d printed: $(cat "$T/out")"
 echo "ok: openssl version -d -m -e names the copy (also reached through a symlink)"
 
-# --- the copy's own openssl.cnf, and its modules ---
 country() {
   "$O" req -new -batch -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$T/k.pem" -out "$T/r.pem" > "$T/log" 2>&1 \
     || { echo "FAIL: openssl req failed: $(cat "$T/log")" >&2; return 1; }
@@ -179,7 +178,6 @@ printf '[provider_sect]\nlegacy = legacy_sect\n[default_sect]\nactivate = 1\n[le
 grep -q '^  legacy$' "$T/out" || fail "the copy's cnf activates legacy, but list -providers shows: $(cat "$T/out")"
 echo "ok: the copy's cnf activating legacy is honoured with no -provider and no environment"
 
-# --- a libcrypto where the tree it implies is not ours ---
 if [ -e "$HOME_PFX/etc/ssl/cert.pem" ]; then COMPILED_FILE="$HOME_PFX/etc/ssl/cert.pem"; else COMPILED_FILE="$CA"; fi
 check_compiled() { # LABEL BIN
   run_driver "$2" "$1"
@@ -210,11 +208,12 @@ if [ "${home_only:-}" = 1 ]; then
   echo "ok: at $HOME_PFX the derived directories are the compiled-in ones"
 fi
 
-# --- a tree that is ours in shape but that libcrypto must not trust: all three directories compiled-in ---
-# It must not be possible to plant an openssl.cnf, a provider or an engine by copying libcrypto next to
-# one: the same checks that pass above fail when the layout is odd, or the tree is writable by others
-# or holds a link. Each case is the copy above with one defect. (A tree owned by a user other than root
-# or the owner of libcrypto also fails; that needs a second user, so it is not tested here.)
+# spec: patches/0004-darwin-relocatable-dirs.patch -- a tree ours in shape that libcrypto must not trust
+#       leaves all three directories compiled-in. Copying libcrypto next to a planted openssl.cnf,
+#       provider or engine must not load them: the checks that pass above fail when the layout is odd,
+#       or the tree is writable by others or holds a link. Each case is the copy above with one
+#       defect. (A tree owned by neither root nor libcrypto's owner also fails; that needs a second
+#       user, so it is not tested here.)
 fresh() { # NAME: a pristine copy at $T/NAME/openssl35
   mkdir -p "$T/$1" || fail "cannot create $T/$1"
   tar -xzf "$T/tree.tar.gz" -C "$T/$1" || fail "cannot extract the tree for $1"

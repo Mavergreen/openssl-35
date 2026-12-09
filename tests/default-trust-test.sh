@@ -40,8 +40,9 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/default-trust-test.XXXXXX")"; trap 'rm -rf "$T"'
 
 [ -f "$P/lib/libcrypto.3.dylib" ] || fail "$P has no lib/libcrypto.3.dylib"
 [ -f "$P/etc/ssl/openssl.cnf" ] || fail "$P has no etc/ssl/openssl.cnf"
-# libcrypto carries OPENSSLDIR as a bare string (patches/0004: the version text is built at run time
-# from the directory libcrypto settled on, and this one is what it falls back to).
+# spec: patches/0004-darwin-relocatable-dirs.patch -- libcrypto carries OPENSSLDIR as a bare string: the
+#       version text is built at run time from the directory libcrypto settled on, and this one is
+#       what it falls back to.
 LC_ALL=C tr -c '[:print:]' '\n' < "$P/lib/libcrypto.3.dylib" | grep -E '^/.*/etc/ssl$' | LC_ALL=C sort -u > "$T/dirs"
 [ "$(cat "$T/dirs")" = "$DIR" ] || fail "libcrypto's compiled-in OPENSSLDIR is '$(cat "$T/dirs" | xargs)', not $DIR"
 echo "ok: libcrypto's OPENSSLDIR is $DIR"
