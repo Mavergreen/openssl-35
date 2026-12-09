@@ -58,9 +58,19 @@ mkrepo() {
   sed "s/^ARCHES=.*/ARCHES=\"$2\"/" "$R/build/arches.sh" > "$1/build/arches.sh"
   cp "$R/components/clang22/version" "$1/components/clang22/"
   cp "$R/UPSTREAM_VERSION" "$1/"
+  cat > "$1/build/fetch-source.sh" <<'EOF'
+#!/bin/sh
+set -eu
+s="$MAVERICKS_BUILD_ROOT/openssl35/src/openssl-stub"
+mkdir -p "$s"
+echo fetched >> "$LOG/fetches"
+printf '%s\n' "$s"
+EOF
   cat > "$1/build/build-slice.sh" <<'EOF'
 #!/bin/sh
 set -eu
+[ "${OPENSSL_SRC:-}" = "$MAVERICKS_BUILD_ROOT/openssl35/src/openssl-stub" ] \
+  || { echo "build.sh handed the slice OPENSSL_SRC='${OPENSSL_SRC:-}'" >&2; exit 8; }
 busy="$MAVERICKS_BUILD_ROOT/slice-busy"
 [ ! -e "$busy" ] || { echo "two slices at once" >&2; exit 9; }
 : > "$busy"
@@ -128,6 +138,7 @@ test_equal_files_merge() {
       || fail "configuration-$a.h is not the $a slice's configuration.h"
   done
   [ "$(xargs < "$T/equal/log/slices")" = "$ARCHES" ] || fail "slices built: $(xargs < "$T/equal/log/slices"), want $ARCHES in order"
+  [ "$(wc -l < "$T/equal/log/fetches" | tr -d ' ')" = 1 ] || fail "the source was not fetched exactly once for all the slices"
   [ "$(xargs < "$T/equal/log/fix")" = "$(for a in $ARCHES; do printf '%s ' "$mbr/openssl35/install-$a"; done | sed 's/ $//')" ] \
     || fail "fix-install-names.sh ran on: $(xargs < "$T/equal/log/fix")"
   for a in $ARCHES; do
