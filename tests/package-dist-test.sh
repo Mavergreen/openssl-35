@@ -25,7 +25,8 @@ printf '#!/bin/sh\nexit 1\n' > "$T/stub/resolve-version.sh"
 run() { DIST="$1" MAVERICKS_BUILD_ROOT="$T/mbr" SHIPYARD_SCRIPTS="$T/stub" sh "$R/build/package.sh" > "$T/out" 2> "$T/err"; }
 release_files() {
   mkdir -p "$1"
-  for f in openssl35-3.5.10-mavericks.1.pkg openssl35-3.5.10-mavericks.1-macos-universal.tar.gz \
+  u="$(cat "$R/UPSTREAM_VERSION")"
+  for f in "openssl35-$u-mavericks.1.pkg" "openssl35-$u-mavericks.1-macos-universal.tar.gz" \
     build-info-openssl35.txt RELEASE_NOTES.md openssl35.xml; do echo old > "$1/$f"; done
 }
 stopped_after_clearing() {

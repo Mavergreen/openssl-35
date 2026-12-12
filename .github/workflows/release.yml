@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       reconcile:
-        description: "Set by the nightly reconcile backstop"
+        description: "Set by the nightly reconcile backstop; decided like a push (release-decision.sh)"
         type: boolean
         default: false
 
@@ -48,33 +48,20 @@ jobs:
       - id: ver
         env:
           LOCAL_RELEASE: ${{ inputs.local_release }}
-          RECONCILE: ${{ inputs.reconcile }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          # spec: SKILL.md "A release is a declared state, not an event" -- a reconcile=true dispatch
-          #       cuts the N+1 a local_release=true one would, then publishes only while
-          #       release-needed.sh still says PUBLISH; a human's local_release=true stays ungated
-          effective_local_release="$LOCAL_RELEASE"
-          [ "$RECONCILE" = true ] && effective_local_release=true
-          mode="$(LOCAL_RELEASE="$effective_local_release" sh "$SHIPYARD_SCRIPTS/release-mode.sh")"
-          full="$(sh "$SHIPYARD_SCRIPTS/release-version.sh" --product openssl35 --mode "$mode")"
-          [ -n "$full" ] || { echo "::error::release-version.sh derived no version"; exit 1; }
-          rel=yes
-          if [ "$mode" != local ] && git rev-parse -q --verify "refs/tags/$full" > /dev/null; then rel=no; fi
-          case "$GITHUB_EVENT_NAME" in
-            push) [ "$GITHUB_REF" = refs/heads/main ] || rel=no ;;
-            workflow_dispatch) : ;;
-            *) rel=no ;;
-          esac
-          if [ "$rel" = yes ] && [ "$RECONCILE" = true ]; then
-            digest="$(sh "$SHIPYARD_SCRIPTS/release-state.sh")"
-            answer="$(sh "$SHIPYARD_SCRIPTS/release-needed.sh" --digest "$digest" --version "$full")"
-            echo "release-needed: $answer"
-            [ "$answer" = PUBLISH ] || rel=no
-          fi
+          # spec: SKILL.md "A release is a declared state, not an event" -- release-decision.sh makes the
+          #       family's one publish decision: only main publishes; a person's local_release=true dispatch
+          #       cuts N+1 ungated; a push, and the reconcile backstop's bot dispatch, publish only when
+          #       release-needed.sh --own-code says PUBLISH
+          sh "$SHIPYARD_SCRIPTS/release-decision.sh" --product openssl35 --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/decision"
+          echo "::notice title=release decision::$(tr '\n' ' ' < "$RUNNER_TEMP/decision")"
+          cat "$RUNNER_TEMP/decision"
+          get() { sed -n "s/^$1=//p" "$RUNNER_TEMP/decision"; }
+          full="$(get version)"; rel="$(get publish)"; mode="$(get mode)"
+          [ -n "$full" ] || { echo "::error::release-decision.sh derived no version"; exit 1; }
           { echo "full=$full"; echo "release=$rel"; echo "mode=$mode"; } >> "$GITHUB_OUTPUT"
-          echo "version=$full publish=$rel mode=$mode"
       - name: The release notes generate
         env:
           GH_TOKEN: ${{ github.token }}
