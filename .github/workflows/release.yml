@@ -21,7 +21,9 @@ permissions:
 
 concurrency:
   group: >-
-    release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+    release-${{ (github.event_name == 'pull_request'
+                 || github.event_name == 'push' && github.ref == 'refs/heads/main')
+                && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # platform: upstream's Makefile names its build tree by absolute path, and the on-target guest and
