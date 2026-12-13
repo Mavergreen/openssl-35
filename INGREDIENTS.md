@@ -153,3 +153,14 @@ the family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "
   `tests/relocation-test.sh` runs a relocated copy with the environment unset, and copies with one
   defect each (a directory not named `lib`, group- or other-writable, a symlink), and
   `tests/macho-contract-test.sh` holds libcrypto to the three compiled-in strings.
+- **`0005-unreadable-default-config-is-missing.patch`** (`crypto/conf/conf_mod.c`, every platform)
+  treats a default `openssl.cnf` that `fopen` refuses with `EACCES` or `EPERM` (the macOS App Sandbox)
+  as a missing one, when the caller asked for missing files to be ignored
+  (`CONF_MFLAGS_IGNORE_MISSING_FILE`, as node and upstream's own default init do) and `OPENSSL_CONF` is
+  unset. So a sandboxed program starts with no configuration, where upstream stops it with a
+  configuration error; a file named by the caller or by `OPENSSL_CONF` that cannot be read stays an
+  error. Trust is not loosened: the keychain union and the default cert file are as before. Shipyard's
+  ruling (QUEUE 286, sandbox addendum, 2026-12-13); found by nodejs-24's
+  `parallel/test-macos-app-sandbox` on 10.9. `tests/relocation-test.sh` starts a node-like driver
+  against a copy whose `openssl.cnf` is mode 000, and with `OPENSSL_CONF` naming it.
+  **Upward:** a candidate for upstream, which tolerates `ENOENT` alone.

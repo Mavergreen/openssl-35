@@ -1,0 +1,37 @@
+--- a/crypto/conf/conf_mod.c
++++ b/crypto/conf/conf_mod.c
+@@ -13,6 +13,7 @@
+ #include "internal/cryptlib.h"
+ #include "internal/rcu.h"
+ #include <stdio.h>
++#include <errno.h>
+ #include <ctype.h>
+ #include <openssl/crypto.h>
+ #include "internal/conf.h"
+@@ -209,6 +210,26 @@
+         file = (char *)filename;
+     }
+ 
++#ifndef OPENSSL_NO_STDIO
++    /*
++     * Mavergreen: a default configuration file this process may not read
++     * (EACCES, or EPERM from the macOS App Sandbox) is treated as a missing
++     * one, so that a sandboxed program still starts. A file named by the
++     * caller or by OPENSSL_CONF stays an error when it cannot be read.
++     */
++    if (filename == NULL && (flags & CONF_MFLAGS_IGNORE_MISSING_FILE) != 0
++        && ossl_safe_getenv("OPENSSL_CONF") == NULL) {
++        FILE *probe = fopen(file, "rb");
++
++        if (probe != NULL) {
++            fclose(probe);
++        } else if (errno == EACCES || errno == EPERM) {
++            ret = 1;
++            goto err;
++        }
++    }
++#endif
++
+     conf = NCONF_new_ex(libctx, NULL);
+     if (conf == NULL)
+         goto err;
