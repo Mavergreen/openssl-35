@@ -26,6 +26,8 @@
 #              libcrypto in a directory not named lib, an etc/ssl that is group-writable, a lib/ossl-modules
 #              that is other-writable, an openssl.cnf that is a symlink, an etc that is a symlink (a
 #              tree owned by another user cannot be made without root, so that rule is not tested);
+#            - a node-like start (tests/fixtures/sandbox-config-driver.c) succeeds when the copy's
+#              openssl.cnf cannot be read (mode 000), and fails when OPENSSL_CONF names that file;
 #            - a libcrypto.3.dylib copied alone, or into a tree with etc/ssl but no openssl.cnf,
 #              reports the compiled-in directories, and the default cert file is then the
 #              compiled-in cert.pem when the host has one, else ca-certs' bundle.
@@ -241,4 +243,25 @@ ln -s "$T/sd/real-etc" "$T/sd/openssl35/etc" || fail "cannot link etc"
 build_driver driver-sd "$T/sd/openssl35/lib"
 check_compiled "a tree whose etc is a symlink" "$T/driver-sd"
 echo "ok: a libcrypto not in a lib directory, or beside a group- or other-writable directory, or a symlinked openssl.cnf or etc, keeps the compiled-in directories"
+
+# spec: patches/0005-unreadable-default-config-is-missing.patch -- shipyard's ruling (QUEUE 286, sandbox
+#       addendum): a default openssl.cnf this process may not read is a missing one, so a sandboxed
+#       program starts (the App Sandbox gives EPERM; mode 000 gives EACCES, the same branch); one named
+#       by OPENSSL_CONF stays fatal. The copy still relocates: lstat, not a read, decides that.
+fresh nr
+chmod 000 "$T/nr/openssl35/etc/ssl/openssl.cnf" || fail "cannot chmod openssl.cnf"
+build_driver driver-nr "$T/nr/openssl35/lib"
+run_driver "$T/driver-nr" "a copy whose openssl.cnf is unreadable"
+expect "a copy whose openssl.cnf is unreadable" dir "$T/nr/openssl35/etc/ssl"
+SB="$CC $CFLAGS -I$P/include $R/tests/fixtures/sandbox-config-driver.c $LDFLAGS -L$C/lib -lssl -lcrypto"
+$SB -Wl,-rpath,"$T/nr/openssl35/lib" -o "$T/sandbox-nr" > "$T/log" 2>&1 \
+  || fail "sandbox-config-driver.c does not build: $(cat "$T/log")"
+got="$("$T/sandbox-nr" 2> "$T/err")" || :
+[ "$got" = started ] || fail "an unreadable default openssl.cnf stopped the start: $got $(cat "$T/err")"
+got="$(OPENSSL_CONF="$T/nr/openssl35/etc/ssl/openssl.cnf" "$T/sandbox-nr" 2> /dev/null)" || :
+[ "$got" = config-error ] || fail "an unreadable OPENSSL_CONF gave '$got', not config-error"
+chmod 644 "$T/nr/openssl35/etc/ssl/openssl.cnf" || fail "cannot chmod openssl.cnf back"
+got="$("$T/sandbox-nr" 2> "$T/err")" || :
+[ "$got" = started ] || fail "the readable copy did not start: $got $(cat "$T/err")"
+echo "ok: an unreadable default openssl.cnf is skipped and the program starts; an unreadable OPENSSL_CONF stays fatal"
 echo "relocation-test: ok ($HA, against $P)"

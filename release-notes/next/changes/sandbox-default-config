@@ -1,0 +1,1 @@
+A program running in the macOS App Sandbox now starts even though it cannot read openssl35's openssl.cnf: an unreadable default configuration is skipped like a missing one. A configuration named by OPENSSL_CONF that cannot be read is still an error.
