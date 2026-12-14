@@ -7,7 +7,7 @@
 #          default: the tree build/build.sh merged under $MAVERICKS_BUILD_ROOT, and a skip (77) when
 #          there is none). On any host: libcrypto's compiled-in OPENSSLDIR is the product's own
 #          /usr/local/mavergreen/openssl35/etc/ssl and nothing else, and a cert.pem the tree holds is a
-#          link to exactly ca-certs' registered bundle. Then, on a host that executes an arch the
+#          relative link that, from that directory, names exactly ca-certs' registered bundle. Then, on a host that executes an arch the
 #          tree holds (Darwin only; arm64 exactly when hw.optional.arm64 is 1, else x86_64, never by
 #          trying; elsewhere it skips, 77), in a disposable copy of the tree's bin, lib and etc, with
 #          every DYLD_* variable unset, OPENSSL_CONF its own openssl.cnf and the default locations
@@ -36,7 +36,9 @@ else
 fi
 P="$(cd "$P" && pwd -P)"
 DIR=/usr/local/mavergreen/openssl35/etc/ssl
-CA=/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt
+# spec: shipyard ruling 2026-12-14 (inter-product --pkg-only links are relative) -- ca-certs' registered bundle,
+#       /usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt, from $DIR.
+CA_REL=../../../ca-certs/etc/openssl/certs/ca-certificates.crt
 T="$(mktemp -d "${TMPDIR:-/tmp}/default-trust-test.XXXXXX")"; trap 'rm -rf "$T"' EXIT; T="$(cd "$T" && pwd -P)"
 
 [ -f "$P/lib/libcrypto.3.dylib" ] || fail "$P has no lib/libcrypto.3.dylib"
@@ -50,8 +52,8 @@ echo "ok: libcrypto's OPENSSLDIR is $DIR"
 if [ -e "$P/etc/ssl/cert.pem" ] || [ -L "$P/etc/ssl/cert.pem" ]; then
   [ -L "$P/etc/ssl/cert.pem" ] || fail "$P/etc/ssl/cert.pem is not a link"
   got="$(readlink "$P/etc/ssl/cert.pem")"
-  [ "$got" = "$CA" ] || fail "$P/etc/ssl/cert.pem points at '$got', not $CA"
-  echo "ok: cert.pem links to $CA"
+  [ "$got" = "$CA_REL" ] || fail "$P/etc/ssl/cert.pem points at '$got', not $CA_REL"
+  echo "ok: cert.pem links to $CA_REL"
 else
   echo "ok: the tree holds no cert.pem (a build tree or the standalone archive)"
 fi

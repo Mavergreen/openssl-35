@@ -10,7 +10,7 @@
 #                                                 arch, as build.sh's stamp, openssl35/built-arches, says
 #            openssl35-VERSION.pkg                derived from the archive (stage_pkg_from_archive.sh,
 #                                                 --requires ca-certs), plus the pkg-only etc/ssl/cert.pem:
-#                                                 an absolute link to ca-certs' registered bundle; staged
+#                                                 a relative link to ca-certs' registered bundle; staged
 #                                                 by stage_product.sh (group openssl, line 35, slim-host
 #                                                 bin/*, share/man/man3/ kept out of the farm as one dir)
 #                                                 with the Sparkle updater build_updater.sh builds for the
@@ -43,7 +43,9 @@ cd "$MAVERICKS_ROOT"
 P=openssl35
 PFX=usr/local/mavergreen/$P
 NAME="OpenSSL 3.5 for Mavericks"
-CA=/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt
+# spec: shipyard ruling 2026-12-14 (inter-product --pkg-only links are relative) -- ca-certs' registered bundle,
+#       /usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt, named from openssl35/etc/ssl.
+CA_REL=../../../ca-certs/etc/openssl/certs/ca-certificates.crt
 work="$MAVERICKS_BUILD_ROOT/$P"
 TREE="$work/universal/$PFX"
 STAMP="$work/built-arches"
@@ -136,7 +138,7 @@ sh "$SHIPYARD/stage_standalone.sh" "$sa_root" "$P" "$V" "$ARCH" "$ARCHIVE" >&2 \
   || die "stage_standalone.sh refused the tree (above)"
 
 pkg_root="$tmp/pkg"
-ln -s "$CA" "$tmp/cert.pem" || die "cannot make the cert.pem link"
+ln -s "$CA_REL" "$tmp/cert.pem" || die "cannot make the cert.pem link"
 sh "$SHIPYARD/stage_pkg_from_archive.sh" --repo "$MAVERICKS_ROOT" --requires ca-certs \
   --pkg-only "$tmp/cert.pem=etc/ssl/cert.pem" \
   "$ARCHIVE" "$MAVERICKS_ROOT/packaging/$P.standalone-bundled" "$pkg_root" >&2 \

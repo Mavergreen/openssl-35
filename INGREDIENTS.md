@@ -46,7 +46,8 @@ releases nothing.
 `build/package.sh` makes the archive first (`openssl35-<version>-macos-<arch>.tar.gz`) and derives the
 pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archive bundles nothing.
 
-- **`etc/ssl/cert.pem` is pkg-only:** an absolute link to ca-certs' registered bundle,
+- **`etc/ssl/cert.pem` is pkg-only:** a relative link (`../../../ca-certs/etc/openssl/certs/ca-certificates.crt`,
+  as shipyard rules for inter-product links) to ca-certs' registered bundle,
   `/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt`, added by
   `stage_pkg_from_archive.sh --pkg-only`; the pkg `--requires ca-certs`. The archive has none:
   libcrypto's default cert file is then ca-certs' bundle, when that is installed (below); `SSL_CERT_FILE` and `-CAfile` override it.

@@ -3,8 +3,8 @@
 #   usage: sh tests/package-test.sh
 #          Reads what build/package.sh left in $DIST (default dist/ in the repo) through shipyard's
 #          pkg_read.sh and tar alone: one openssl35-<v>.pkg and one openssl35-<v>-macos-<arch>.tar.gz.
-#          The archive carries no etc/ssl/cert.pem; the pkg's is a symlink to exactly ca-certs'
-#          registered bundle. The manifest names product openssl35, group openssl, line 35, requires
+#          The archive carries no etc/ssl/cert.pem; the pkg's is a relative symlink that, from
+#          $PFX/etc/ssl, names exactly ca-certs' registered bundle. The manifest names product openssl35, group openssl, line 35, requires
 #          ca-certs and slim-host bin/*, and its exports-exclude is exactly the one directory entry
 #          share/man/man3/ (the pkg carries man3 pages), with no per-page entry. dev.mavergreen.base
 #          is the first component and the floor is 10.9.5. Neither form carries a static archive.
@@ -29,7 +29,9 @@ fail() { echo "FAIL: $1"; exit 1; }
 bad=0; failed=0
 complain() { echo "FAIL: $1"; bad=1; }
 PFX=usr/local/mavergreen/openssl35
-CA=/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt
+# spec: shipyard ruling 2026-12-14 (inter-product --pkg-only links are relative) -- from openssl35/etc/ssl to
+#       ca-certs' registered bundle, /usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt.
+CA_REL=../../../ca-certs/etc/openssl/certs/ca-certificates.crt
 ID="$(sh "$SHIPYARD/product-name.sh" identifier openssl35)" || fail "openssl35 is not in shipyard's registry"
 UPD="$(sh "$SHIPYARD/product-name.sh" updater-app openssl35)" || fail "no updater-app for openssl35"
 AGENT="Library/LaunchAgents/$(sh "$SHIPYARD/product-name.sh" agent-label openssl35).plist" || fail "no agent-label for openssl35"
@@ -59,7 +61,7 @@ test_pkg_cert_pem_is_link() {
     || { complain "pkg_read.sh cannot unpack $PFX/etc/ssl/cert.pem"; return 0; }
   [ -L "$T/p/$PFX/etc/ssl/cert.pem" ] || { complain "the unpacked cert.pem is not a symlink"; return 0; }
   got="$(readlink "$T/p/$PFX/etc/ssl/cert.pem")"
-  [ "$got" = "$CA" ] || complain "cert.pem points at '$got', not $CA"
+  [ "$got" = "$CA_REL" ] || complain "cert.pem points at '$got', not $CA_REL"
 }
 
 test_manifest() {

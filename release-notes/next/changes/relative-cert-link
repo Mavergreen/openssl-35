@@ -1,0 +1,1 @@
+openssl35's link to ca-certs' certificate bundle is now relative, so it holds when the products are installed somewhere other than /usr/local.
