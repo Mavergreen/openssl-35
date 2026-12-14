@@ -3,7 +3,7 @@
 #   usage: sh tests/package-test.sh
 #          Reads what build/package.sh left in $DIST (default dist/ in the repo) through shipyard's
 #          pkg_read.sh and tar alone: one openssl35-<v>.pkg and one openssl35-<v>-macos-<arch>.tar.gz.
-#          The archive carries no etc/ssl/cert.pem; the pkg's is a relative symlink that, from
+#          Neither holds two paths that differ only by case. The archive carries no etc/ssl/cert.pem; the pkg's is a relative symlink that, from
 #          $PFX/etc/ssl, names exactly ca-certs' registered bundle. The manifest names product openssl35, group openssl, line 35, requires
 #          ca-certs and slim-host bin/*, and its exports-exclude is exactly the one directory entry
 #          share/man/man3/ (the pkg carries man3 pages), with no per-page entry. dev.mavergreen.base
@@ -53,6 +53,16 @@ sed 's|^\./||; s|/$||' "$T/tar" > "$T/tarpaths"
 test_archive_has_no_cert_pem() {
   if grep -qx "$TOP/etc/ssl/cert.pem" "$T/tarpaths"; then complain "the archive carries $TOP/etc/ssl/cert.pem"; fi
   grep -qx "$TOP/etc/ssl/openssl.cnf" "$T/tarpaths" || complain "the archive has no $TOP/etc/ssl/openssl.cnf"
+}
+
+# spec: cmake's report 2026-12-14 -- upstream installs man3 links that differ only by case
+#       (OPENSSL_VERSION_MAJOR.3ossl and OPENSSL_version_major.3ossl); on a case-insensitive volume, the
+#       default on macOS, the second collides with the first, and product-tar.py refuses the archive.
+test_no_case_only_duplicates() {
+  d="$(LC_ALL=C tr '[:upper:]' '[:lower:]' < "$T/tarpaths" | LC_ALL=C sort | uniq -d)"
+  [ -z "$d" ] || complain "the archive holds paths that differ only by case: $(echo $d | cut -c1-200)"
+  d="$(cut -f1 "$T/list" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sort | uniq -d)"
+  [ -z "$d" ] || complain "the pkg holds paths that differ only by case: $(echo $d | cut -c1-200)"
 }
 
 test_pkg_cert_pem_is_link() {
@@ -200,7 +210,7 @@ test_conformance_ok() {
   esac
 }
 
-for t in test_archive_has_no_cert_pem test_pkg_cert_pem_is_link test_manifest test_base_first_and_floor \
+for t in test_archive_has_no_cert_pem test_no_case_only_duplicates test_pkg_cert_pem_is_link test_manifest test_base_first_and_floor \
   test_no_static test_no_path_outside_prefix test_farm_leaves_out_man3 test_cnf_ends_with_include \
   test_postinstall_makes_dropin test_conformance_ok; do
   bad=0

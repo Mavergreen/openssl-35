@@ -102,6 +102,21 @@ trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 sa_root="$tmp/standalone"
 mkdir -p "$sa_root/${PFX%/*}" || die "cannot create $sa_root"
 cp -pR "$TREE" "$sa_root/$PFX" || die "cannot copy $TREE"
+# spec: cmake's report 2026-12-14 -- upstream installs man3 links that differ only by case
+#       (OPENSSL_VERSION_MAJOR.3ossl beside OPENSSL_version_major.3ossl, each to the same page). A
+#       case-insensitive volume, macOS's default, holds one of them, and product-tar.py refuses the
+#       archive. Of each set, the name that sorts last in C order stays (the function's spelling); on
+#       such a volume it answers to the others' names too.
+(cd "$sa_root/$PFX" && find . -print) | LC_ALL=C sort -r \
+  | awk '{ k = tolower($0); if (k in seen) print; else seen[k] = 1 }' > "$tmp/casedups" \
+  || die "cannot list $sa_root/$PFX"
+while IFS= read -r f; do
+  rm -f "$sa_root/$PFX/$f" || die "cannot remove $f, a case-only duplicate"
+done < "$tmp/casedups"
+(cd "$sa_root/$PFX" && find . -type l -print) > "$tmp/links" || die "cannot list links in $sa_root/$PFX"
+while IFS= read -r f; do
+  [ -e "$sa_root/$PFX/$f" ] || die "$f dangles once case-only duplicates are gone"
+done < "$tmp/links"
 # spec: SKILL.md "Standalone archive" -- a script in the archive finds its own files from its own
 #       location; upstream's c_rehash names its install prefix and OPENSSLDIR as literals. The prefix
 #       becomes the script's own tree, and OPENSSLDIR is asked of that tree's openssl, so c_rehash
