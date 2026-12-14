@@ -11,8 +11,8 @@
 #          passes and that its arm64 signatures are read (one flipped byte fails); that an x86_64
 #          tree stamped modern fails and one stamped mavericks passes; that a libcrypto naming a
 #          /usr/local path outside the declared directories fails, while the declared ones pass; that
-#          libcrypto, which links Security and CoreFoundation, must load both, and that another image
-#          loading either fails; and that a tree with no stamp fails. Exits 77, naming the reason on stderr, when a prerequisite is missing: cc-env.sh's
+#          an image loading a framework fails, libcrypto (which once read the keychain) or libssl;
+#          and that a tree with no stamp fails. Exits 77, naming the reason on stderr, when a prerequisite is missing: cc-env.sh's
 #          x86_64 environment, ld64.lld beside its clang, python3, or the arm64 SDK (cached or
 #          fetchable); past those, any failure is the test's.
 set -eu
@@ -61,12 +61,12 @@ slice_x86_64() {
   p="$1/$PFX"; mkdir -p "$p/bin" "$p/lib/ossl-modules" "$T/src"
   # spec: the contract allows /usr/local strings only under the declared OPENSSLDIR, ENGINESDIR and
   #       MODULESDIR, which libcrypto names alone, in its own strings and in buildinf's compiler line,
-  #       and ca-certs' registered bundle, which is libcrypto's alone.
+  #       and ca-certs' registered bundle and prefix, which are libcrypto's alone.
   cat > "$T/src/c.c" << EOF
 int c(void) { return 1; }
 const char *d(int i) {
   static const char *s[] = { "/$PFX/etc/ssl", "/$PFX/etc/ssl/cert.pem", "/$PFX/lib/engines-3",
-    "/$PFX/lib/ossl-modules", "/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt", "compiler: cc -DOPENSSLDIR=\\\\\"/$PFX/etc/ssl\\\\\" -DMODULESDIR=\\\\\"/$PFX/lib/ossl-modules\\\\\"" };
+    "/$PFX/lib/ossl-modules", "/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt", "/usr/local/mavergreen/ca-certs", "compiler: cc -DOPENSSLDIR=\\\\\"/$PFX/etc/ssl\\\\\" -DMODULESDIR=\\\\\"/$PFX/lib/ossl-modules\\\\\"" };
   return s[i];
 }
 EOF
@@ -75,11 +75,11 @@ EOF
   printf 'int s(void); int c(void); int main(void) { return s() + c(); }\n' > "$T/src/m.c"
   printf 'int c(void); int m(void) { return c(); }\n' > "$T/src/p.c"
   set -- $CFLAGS $LDFLAGS
-  "$CC" "$@" -dynamiclib -install_name "/$PFX/lib/libcrypto.3.dylib" -o "$p/lib/libcrypto.3.dylib" "$T/src/c.c" $FW_NEEDED || fail "x86_64 libcrypto"
+  "$CC" "$@" -dynamiclib -install_name "/$PFX/lib/libcrypto.3.dylib" -o "$p/lib/libcrypto.3.dylib" "$T/src/c.c" || fail "x86_64 libcrypto"
   "$CC" "$@" -dynamiclib -install_name "/$PFX/lib/libssl.3.dylib" -o "$p/lib/libssl.3.dylib" "$T/src/s.c" "$p/lib/libcrypto.3.dylib" || fail "x86_64 libssl"
   "$CC" "$@" -o "$p/bin/openssl" "$T/src/m.c" "$p/lib/libssl.3.dylib" "$p/lib/libcrypto.3.dylib" || fail "x86_64 openssl"
   "$CC" "$@" -bundle -o "$p/lib/ossl-modules/legacy.dylib" "$T/src/p.c" "$p/lib/libcrypto.3.dylib" || fail "x86_64 legacy"
-  "$CC" "$@" -dynamiclib -install_name @rpath/libcrypto.3.dylib -o "$T/stray-libcrypto.3.dylib" "$T/src/c-stray.c" $FW_NEEDED \
+  "$CC" "$@" -dynamiclib -install_name @rpath/libcrypto.3.dylib -o "$T/stray-libcrypto.3.dylib" "$T/src/c-stray.c" \
     || fail "x86_64 libcrypto naming a stray /usr/local path"
 }
 
@@ -87,26 +87,22 @@ slice_arm64() {
   p="$1/$PFX"; mkdir -p "$p/bin" "$p/lib/ossl-modules" "$T/obj"
   for s in c s main m; do arm64_obj "_$s" "$T/obj/$s.o"; done
   set -- -arch arm64 -platform_version macos 11.0 11.3 -syslibroot "$SDK11" -lSystem
-  "$LLD" "$@" -dylib -install_name "/$PFX/lib/libcrypto.3.dylib" -o "$p/lib/libcrypto.3.dylib" "$T/obj/c.o" $FW || fail "arm64 libcrypto"
+  "$LLD" "$@" -dylib -install_name "/$PFX/lib/libcrypto.3.dylib" -o "$p/lib/libcrypto.3.dylib" "$T/obj/c.o" || fail "arm64 libcrypto"
   "$LLD" "$@" -dylib -install_name "/$PFX/lib/libssl.3.dylib" -o "$p/lib/libssl.3.dylib" "$T/obj/s.o" "$p/lib/libcrypto.3.dylib" || fail "arm64 libssl"
   "$LLD" "$@" -o "$p/bin/openssl" "$T/obj/main.o" "$p/lib/libssl.3.dylib" "$p/lib/libcrypto.3.dylib" || fail "arm64 openssl"
   "$LLD" "$@" -bundle -o "$p/lib/ossl-modules/legacy.dylib" "$T/obj/m.o" "$p/lib/libcrypto.3.dylib" || fail "arm64 legacy"
 }
 
-# spec: INGREDIENTS.md "Patches to OpenSSL" -- libcrypto links the two frameworks the keychain
-#       union calls.
-FW="-framework Security -framework CoreFoundation"
-# platform: clang22's clang.cfg links x86_64 with -dead_strip_dylibs, and these fixtures call nothing.
-FW_NEEDED="-Wl,-needed_framework,Security -Wl,-needed_framework,CoreFoundation"
 slice_x86_64 "$T/x86_64"
 slice_arm64 "$T/arm64"
 for a in x86_64 arm64; do
   sh "$R/build/fix-install-names.sh" "$T/$a" > "$T/fix.$a" 2>&1 || { cat "$T/fix.$a"; fail "fix-install-names.sh on the $a slice"; }
 done
-# spec: INGREDIENTS.md "Patches to OpenSSL" -- libcrypto alone loads the two: a libcrypto loading
-#       neither fails, and so does a libssl loading Security.
-"$CC" $CFLAGS $LDFLAGS -dynamiclib -install_name @rpath/libcrypto.3.dylib -o "$T/nofw-libcrypto.3.dylib" "$T/src/c.c" \
-  || fail "x86_64 libcrypto without the frameworks"
+# spec: INGREDIENTS.md "Patches to OpenSSL" -- no image loads a framework (the trust libcrypto reads
+#       is ca-certs' compiled files): a libcrypto loading Security fails, and so does a libssl.
+# platform: clang22's clang.cfg links x86_64 with -dead_strip_dylibs, and these fixtures call nothing.
+"$CC" $CFLAGS $LDFLAGS -dynamiclib -install_name @rpath/libcrypto.3.dylib -o "$T/fw-libcrypto.3.dylib" "$T/src/c.c" \
+  -Wl,-needed_framework,Security || fail "x86_64 libcrypto loading Security"
 "$CC" $CFLAGS $LDFLAGS -dynamiclib -install_name @rpath/libssl.3.dylib -o "$T/fw-libssl.3.dylib" "$T/src/s.c" \
   "$T/x86_64/$PFX/lib/libcrypto.3.dylib" -Wl,-needed_framework,Security || fail "x86_64 libssl loading Security"
 
@@ -172,14 +168,14 @@ arches x86_64"
     || { cat "$T/stray.out"; fail "the failure does not name the stray path"; }
 }
 
-test_libcrypto_without_frameworks_fails() {
-  tree nofw x86_64 "mode mavericks
+test_libcrypto_loading_a_framework_fails() {
+  tree fwcrypto x86_64 "mode mavericks
 arches x86_64"
-  cp "$T/nofw-libcrypto.3.dylib" "$T/nofw/openssl35/universal/$PFX/lib/libcrypto.3.dylib" || fail "copy the libcrypto without frameworks"
-  contract nofw
-  [ "$crc" -eq 1 ] || { cat "$T/nofw.out"; fail "a libcrypto loading neither framework passed (exit $crc)"; }
-  grep -q 'lib/libcrypto.3.dylib (x86_64) does not load /System/Library/Frameworks/Security.framework/' "$T/nofw.out" \
-    || { cat "$T/nofw.out"; fail "the failure does not name Security"; }
+  cp "$T/fw-libcrypto.3.dylib" "$T/fwcrypto/openssl35/universal/$PFX/lib/libcrypto.3.dylib" || fail "copy the libcrypto loading Security"
+  contract fwcrypto
+  [ "$crc" -eq 1 ] || { cat "$T/fwcrypto.out"; fail "a libcrypto loading Security passed (exit $crc)"; }
+  grep -q 'lib/libcrypto.3.dylib (x86_64) loads /System/Library/Frameworks/Security.framework/' "$T/fwcrypto.out" \
+    || { cat "$T/fwcrypto.out"; fail "the failure does not name libcrypto's Security load"; }
 }
 
 test_framework_outside_libcrypto_fails() {
@@ -204,7 +200,7 @@ test_arm64_signature_is_read
 test_x86_64_tree_modern_stamp_fails
 test_x86_64_tree_mavericks_stamp_passes
 test_stray_usr_local_string_fails
-test_libcrypto_without_frameworks_fails
+test_libcrypto_loading_a_framework_fails
 test_framework_outside_libcrypto_fails
 test_no_stamp_fails
 echo "macho-contract-fixture-test: ok"
