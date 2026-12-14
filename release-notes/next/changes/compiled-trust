@@ -1,0 +1,1 @@
+openssl35 now trusts what ca-certs compiles from your keychains and its bundle, refuses whatever ca-certs denies, and ignores SSL_CERT_FILE and SSL_CERT_DIR.

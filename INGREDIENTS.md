@@ -50,6 +50,7 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
   `/usr/local/mavergreen/ca-certs/etc/openssl/certs/ca-certificates.crt`, added by
   `stage_pkg_from_archive.sh --pkg-only`; the pkg `--requires ca-certs`. The archive has none:
   libcrypto's default cert file is then ca-certs' bundle, when that is installed (below); `SSL_CERT_FILE` and `-CAfile` override it.
+  With ca-certs' compiled trust installed, the default cert file is not read at all (0002, below).
 - **`bin/c_rehash` is made relative, not declared:** upstream's script sets its install prefix and
   `OPENSSLDIR` as literals. The staged tree finds its prefix from the script's own location (Perl's
   `FindBin::RealBin`) and asks that prefix's `bin/openssl version -d` for `OPENSSLDIR`. So it
@@ -62,7 +63,9 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
   compiled-in `OPENSSLDIR`, `ENGINESDIR` and `MODULESDIR` stay the absolute prefix paths (they are what
   libcrypto falls back to, and `check-standalone-archive.sh` still reports them as warnings). A
   relocated tree has no `cert.pem`, so its default cert file is ca-certs' bundle (the pkg's `cert.pem`
-  link names the same file); `SSL_CERT_FILE` and `-CAfile` still win.
+  link names the same file); `SSL_CERT_FILE` and `-CAfile` still win. Both matter only without
+  ca-certs' compiled trust; with it, a relocated tree reads the `ca-certs` beside it when there is one,
+  else `/usr/local/mavergreen/ca-certs` (0002, below).
 - **`etc/ssl/openssl.cnf`** is upstream's, plus what `patches/0003-openssl-cnf-mavergreen-dropin.patch`
   appends: a comment and, as its last line, `.include /usr/local/mavergreen/etc/openssl35/openssl.cnf.d`.
   The product owns the file and every upgrade replaces it. The user owns that directory: their `*.cnf`
@@ -80,46 +83,56 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
 through shipyard's `apply_patches.sh`, to the verified and freshly extracted tree before Configure; a
 patch that does not apply fails the build, naming it. On an OpenSSL bump, refresh any that no longer
 apply against the new source. 0001 and 0002 implement the spec's "Trust": libcrypto's default trust is
-the family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "Trust invariants").
+the trust **ca-certs compiles** (ca-certs' `share/ca-certs/trust-cases/CONSUMER.md`, format
+`mavergreen-trust 1`), which every family consumer reads the same way.
 
-- **Why:** every consumer reaches the keychain's verdict, and the bundle serves those that cannot read
-  it. Default trust is whatever the default locations load (the `cert.pem` link, `SSL_CERT_FILE`,
-  `SSL_CERT_DIR`, `openssl.cnf`) **plus** the anchors the user, admin and system trust domains hold
-  for SSL; a certificate the keychain denies vetoes every chain it is in, through any store. No
-  variable turns it off, and `OPENSSL_X509_TEA_DISABLE` (Apple's 0.9.8 fallback switch) is not
-  honoured.
-- **`0001-x509-keychain-union-core.patch`** adds `crypto/x509/keychain_union_core.[ch]`, the
-  platform-independent core: from the enumerated entries (DER, domain, that domain's SSL result) it
-  resolves the anchors (user over admin over system; TrustRoot anchors only a self-signed certificate,
-  TrustAsRoot only one that is not, as Go 1.17 resolved them) and the deny set (SHA-256 of each
-  denied certificate). It calls neither Apple nor OpenSSL, so `tests/trust-core-test.sh` builds and
-  runs it on any host.
-- **`0002-x509-keychain-union-trust.patch`** adds the enumeration (`keychain_union_darwin.[ch]`:
-  `SecTrustSettingsCopyCertificates`, `SecTrustSettingsCopyTrustSettings`, `SecCertificateCopyData`,
-  and `SecPolicyCopyProperties` to recognise the SSL policy, all public on 10.9; only under
-  `__APPLE__` and not iOS; a domain that fails to enumerate is skipped) and libcrypto's side
-  (`x509_keychain.c`: read once per process with `CRYPTO_THREAD_run_once`, and held until it exits,
-  so a keychain change reaches a running process only after it restarts). It hooks two upstream
-  files. `by_file.c`: loading the default file (`X509_STORE_set_default_paths`,
-  `SSL_CTX_set_default_verify_file` or `_paths`, and the `openssl` commands without `-CAfile`) first
-  adds the keychain's anchors, whatever file `SSL_CERT_FILE` names and whether or not it loads; a
-  TrustAsRoot anchor gets explicit `anyExtendedKeyUsage` trust so that it anchors without
-  `X509_V_FLAG_PARTIAL_CHAIN`. `x509_vfy.c`: after the chain is built, a denied certificate in it
-  fails verification with `X509_V_ERR_CERT_REJECTED` at its depth, through `verify_cb`; a DANE-EE
-  leaf match, which skips chain building, gets the same check on the leaf. The rest is
-  `build.info` and declarations.
-- **Linking:** libcrypto links `-framework Security -framework CoreFoundation` (`LDLIBS`), and every
-  image links `-dead_strip_dylibs`, so libcrypto alone loads the two; `tests/macho-contract-test.sh`
-  holds it to that.
-- **Credit:** the core and the enumeration port golang-port's
-  `overlay/src/crypto/x509/root_keychainunion*.go`, which adapt Go 1.16/1.17's
-  `crypto/x509/root_darwin.go` (Copyright 2020 The Go Authors; BSD-style licence). Each added file
-  says so and lists its changes from golang-port's.
-- **Tests:** `tests/trust-core-test.sh` (any host) unit-tests the core; `tests/trust-keychain-test.sh`
-  (on-target, in the 10.9 guest and on the Apple Silicon runner) writes admin-domain trust settings
-  and proves the union and the veto through `openssl verify` and `s_client`.
-- **Upward:** a candidate for upstream OpenSSL as an `org.openssl.keychain` store beside winstore;
-  not blocking.
+- **Why:** one compiler turns the keychain's user, admin and system trust settings and ca-certs' own
+  bundle, withdrawn roots and blocked intermediates into one store, and every consumer reaches its
+  verdict. It replaces the keychain union, which read the keychain itself and missed admin denies whose
+  certificate is in no keychain (QUEUE 8: ca-certs' OneCRL blocked intermediates). Maintainer
+  decisions (ca-certs' trust-compiler spec, 2026-12-13): ca-certs is required, `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` are dropped, a root is removed by marking it Never Trust, other bundles are not inputs.
+- **`0001-mavergreen-trust-core.patch`** adds `crypto/x509/mavergreen_trust_core.[ch]`, the
+  platform-independent core: the format line (exactly `mavergreen-trust 1`), the deny file (each line
+  blank, a `#` comment, `sha256 <64 lowercase hex>` or `sha1 <40 lowercase hex>`; anything else makes
+  it malformed), and the build a process reads (`var/trust/uid/<uid>/current` if it exists, else
+  `var/trust/system/current`, resolved once). It uses libc only, so `tests/trust-core-test.sh` builds
+  and runs it on any host.
+- **`0002-mavergreen-trust-libcrypto.patch`** adds libcrypto's side (`x509_mavergreen_trust.c`), read
+  once per process with `CRYPTO_THREAD_run_once` and held until it exits, so a trust change reaches a
+  running process only after it restarts. **Where:** ca-certs is `/usr/local/mavergreen/ca-certs`,
+  except that a tree libcrypto found itself in (0004: `T/etc/ssl`) uses `T`'s sibling `ca-certs` when
+  that exists and passes 0004's rule for the tree: the directory holding `T`, `ca-certs`, and its
+  `var` and `var/trust` when present, are each a directory and not a symlink, owned by root or by
+  `T`'s owner, and writable by neither group nor others (so another user cannot plant trust beside a
+  tree unpacked in a shared directory); otherwise ca-certs is the host's. For the pkg both are the
+  same directory, and the tests use the sibling. **States:**
+  *present*: the default load (`by_file.c`: `X509_STORE_set_default_paths`,
+  `SSL_CTX_set_default_verify_file` or `_paths`, the `openssl` commands without `-CAfile`) adds
+  `keychain-anchors.pem` and `bundle-anchors.pem` and nothing else: `SSL_CERT_FILE`, the default file,
+  `SSL_CERT_DIR` and the default directory (`by_dir.c`) are not read; an anchor that is not
+  self-signed gets explicit `anyExtendedKeyUsage` trust, so it anchors where it sits without
+  `X509_V_FLAG_PARTIAL_CHAIN`. *Broken* (an unknown format; a deny, or an anchor file, that is
+  missing, unreadable or malformed; outputs the process cannot read, as in the App Sandbox): one
+  stderr line, `openssl35: <path>: <reason>; trusting nothing`, no anchors, and every verification
+  fails with `X509_V_ERR_UNSPECIFIED`, explicit stores included; the process still starts. *Absent*
+  (no `var/trust`): upstream's default trust, and on macOS one stderr line saying ca-certs is not
+  installed. **Veto:** `x509_vfy.c` rejects a chain holding a certificate whose SHA-256 or SHA-1 is in
+  `deny`, with `X509_V_ERR_CERT_REJECTED` at its depth through `verify_cb`, whatever store the caller
+  built (`-CAfile` included), also when the chain did not build (the veto is then the reason given),
+  and on a DANE-EE leaf match, which skips chain building. The rest is `build.info` and declarations.
+  `by_store.c` needs no hook: 3.5 has no default store URI.
+- **Linking:** libcrypto links no framework, and nothing else is loaded but `/usr/lib`;
+  `tests/macho-contract-test.sh` holds every image to that, and libcrypto to naming
+  `/usr/local/mavergreen/ca-certs`.
+- **Tests:** `tests/trust-core-test.sh` (any host) unit-tests the core. `tests/trust-consumer-test.sh`
+  (macOS, in the 10.9 guest and on the modern runner) runs ca-certs' consumer table, from the installed
+  `share/ca-certs/trust-cases`, through a relocated copy whose sibling `ca-certs` names each case, plus
+  `SSL_CERT_FILE`/`SSL_CERT_DIR` adding nothing, `-CAfile`, DANE-EE, uid over system, ca-certs absent,
+  and one process keeping its first build. `tests/trust-keychain-test.sh` (on-target) writes
+  admin-domain trust settings, waits for ca-certs' LaunchDaemon to recompile, and proves anchors and
+  the veto through `openssl verify` and `s_client`; on every Mac it also refuses a OneCRL
+  intermediate ca-certs blocks (QUEUE 8).
 - **`0003-openssl-cnf-mavergreen-dropin.patch`** appends the drop-in `.include` to upstream's
   `apps/openssl.cnf`, the file `make install_ssldirs` installs as `openssl.cnf` and `openssl.cnf.dist`
   (see `etc/ssl/openssl.cnf`, above). `tests/config-dropin-test.sh` shows a drop-in changing what the
@@ -148,8 +161,8 @@ the family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "
   puts that contract path first among bundles), whether the directories were derived or compiled in;
   the check is made once per process. Environment variables keep their upstream precedence
   (`OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), and nothing
-  new is read. The keychain union (0001, 0002) is untouched: it hooks the default-file load, so its
-  anchors and its Deny veto apply whatever that resolves to, a missing file included.
+  new is read. With ca-certs' compiled trust installed (0001, 0002) the default cert file is not read
+  at all; its anchors and its veto apply whatever the directories resolve to.
   `tests/relocation-test.sh` runs a relocated copy with the environment unset, and copies with one
   defect each (a directory not named `lib`, group- or other-writable, a symlink), and
   `tests/macho-contract-test.sh` holds libcrypto to the three compiled-in strings.
@@ -159,7 +172,7 @@ the family's **keychain union**, as golang-126/127's is (golang-127 `PORT.md`, "
   (`CONF_MFLAGS_IGNORE_MISSING_FILE`, as node and upstream's own default init do) and `OPENSSL_CONF` is
   unset. So a sandboxed program starts with no configuration, where upstream stops it with a
   configuration error; a file named by the caller or by `OPENSSL_CONF` that cannot be read stays an
-  error. Trust is not loosened: the keychain union and the default cert file are as before. Shipyard's
+  error. Trust is not loosened: ca-certs' compiled trust and the default cert file are as before. Shipyard's
   ruling (QUEUE 286, sandbox addendum, 2026-12-13); found by nodejs-24's
   `parallel/test-macos-app-sandbox` on 10.9. `tests/relocation-test.sh` starts a node-like driver
   against a copy whose `openssl.cnf` is mode 000, and with `OPENSSL_CONF` naming it.
