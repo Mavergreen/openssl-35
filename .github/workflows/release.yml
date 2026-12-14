@@ -33,7 +33,7 @@ env:
   MAVERICKS_BUILD_ROOT: /tmp/mm-build
 
 jobs:
-  ver:
+  version-check:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,20 +81,11 @@ jobs:
           require-jobs: |
             build
             on-mavericks
-
-  version-check:
-    needs: ver
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with: { fetch-depth: 0, persist-credentials: false }
-      - uses: Mavergreen/shipyard/.github/actions/install@v1
       - name: Check the release version
         env:
-          V: ${{ needs.ver.outputs.version }}
-          MODE: ${{ needs.ver.outputs.mode }}
-          PUBLISHING: ${{ needs.ver.outputs.publish }}
+          V: ${{ steps.ver.outputs.full }}
+          MODE: ${{ steps.ver.outputs.mode }}
+          PUBLISHING: ${{ steps.ver.outputs.release }}
         run: |
           sh "$SHIPYARD_SCRIPTS/check-release-version.sh" --product openssl35 --version "$V" --sha "$GITHUB_SHA" \
             --publishing "$PUBLISHING" --mode "$MODE"
@@ -103,12 +94,12 @@ jobs:
     uses: Mavergreen/shipyard/.github/workflows/family-conventions.yml@v1
 
   build:
-    needs: [ver, version-check]
-    if: needs.ver.outputs.reuse == ''
+    needs: [version-check]
+    if: needs.version-check.outputs.reuse == ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      V: ${{ needs.ver.outputs.version }}
+      V: ${{ needs.version-check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0, persist-credentials: false }
@@ -118,7 +109,7 @@ jobs:
           [ -n "${SHIPYARD_VERSION:-}" ] \
             || { echo "::error::install@v1 set no SHIPYARD_VERSION, which the base component in the pkg is versioned by"; exit 1; }
           echo "SHIPYARD_VERSION=$SHIPYARD_VERSION"
-      - name: Pin the version the ver job derived, and stage the release out of tree
+      - name: Pin the version the version-check job derived, and stage the release out of tree
         run: |
           printf '%s\n' "$V" > VERSION
           echo "DIST=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
@@ -127,19 +118,19 @@ jobs:
       - name: Build x86_64 and arm64 and merge them
         run: sh build/build.sh
       - name: The signing key is visible to a publishing run
-        if: needs.ver.outputs.publish == 'yes'
+        if: needs.version-check.outputs.publish == 'yes'
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: printenv SPARKLE_PRIVATE_KEY | grep -q . || { echo "::error::SPARKLE_PRIVATE_KEY is not visible to this repo"; exit 1; }
       - name: Package the archive, the pkg, the notes and the feed, and check their conformance
         env:
-          SPARKLE_PRIVATE_KEY: ${{ needs.ver.outputs.publish == 'yes' && secrets.SPARKLE_PRIVATE_KEY || '' }}
+          SPARKLE_PRIVATE_KEY: ${{ needs.version-check.outputs.publish == 'yes' && secrets.SPARKLE_PRIVATE_KEY || '' }}
           GH_TOKEN: ${{ github.token }}
         run: sh build/package.sh
       - name: The repo's tests, on the merged tree and the packaged release
         run: sh "$SHIPYARD_SCRIPTS/run-repo-tests.sh"
       - name: The feed is an upgrade on this line
-        if: needs.ver.outputs.publish == 'yes'
+        if: needs.version-check.outputs.publish == 'yes'
         run: |
           sh "$SHIPYARD_SCRIPTS/assert_appcast_upgradeable.sh" --appcast "$DIST/openssl35.xml" --version "$V" \
             --upstream-glob '3.5.*'
@@ -172,9 +163,9 @@ jobs:
         run: sh "$SHIPYARD_SCRIPTS/assert-tree-clean.sh"
 
   on-mavericks:
-    needs: [ver, build]
+    needs: [version-check, build]
     if: >-
-      needs.ver.outputs.reuse == '' &&
+      needs.version-check.outputs.reuse == '' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 150
@@ -199,7 +190,7 @@ jobs:
       - name: On Mac OS X 10.9, upstream's make test on the x86_64 build, then the pkg installed and smoked
         uses: Mavergreen/mavericks-vm@v1
         env:
-          OPENSSL35_VERSION: ${{ needs.ver.outputs.version }}
+          OPENSSL35_VERSION: ${{ needs.version-check.outputs.version }}
           SHIPYARD_SCRIPTS: ${{ github.workspace }}/.ci/shipyard/scripts
         with:
           image-key: ${{ secrets.MAVERICKS_VM_KEY }}
@@ -233,12 +224,12 @@ jobs:
             sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
 
   modern-smoke:
-    needs: [ver, build]
-    if: needs.ver.outputs.publish == 'yes'
+    needs: [version-check, build]
+    if: needs.version-check.outputs.publish == 'yes'
     runs-on: macos-26
     timeout-minutes: 35
     env:
-      V: ${{ needs.ver.outputs.version }}
+      V: ${{ needs.version-check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
@@ -301,8 +292,8 @@ jobs:
           [ -d /usr/local/mavergreen/etc/openssl35/openssl.cnf.d ] || { echo "the pkg's postinstall left no openssl.cnf.d"; exit 1; }
 
   scan:
-    needs: [ver, build]
-    if: always() && needs.ver.outputs.publish == 'yes'
+    needs: [version-check, build]
+    if: always() && needs.version-check.outputs.publish == 'yes'
     permissions:
       actions: read
       contents: read
@@ -313,33 +304,33 @@ jobs:
       SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
 
   publish:
-    needs: [ver, version-check, build, on-mavericks, modern-smoke, scan]
-    if: needs.ver.outputs.publish == 'yes'
+    needs: [version-check, build, on-mavericks, modern-smoke, scan]
+    if: needs.version-check.outputs.publish == 'yes'
     permissions:
       contents: write
     uses: Mavergreen/shipyard/.github/workflows/publish-release.yml@v1
     with:
-      version: ${{ needs.ver.outputs.version }}
+      version: ${{ needs.version-check.outputs.version }}
       product: openssl35
-      release-mode: ${{ needs.ver.outputs.mode }}
+      release-mode: ${{ needs.version-check.outputs.mode }}
       artifact: openssl35-dist
 
   retry:
-    needs: [ver, publish]
-    if: always() && (needs.publish.result == 'failure' || (needs.publish.result == 'skipped' && needs.ver.outputs.publish == 'yes'))
+    needs: [version-check, publish]
+    if: always() && (needs.publish.result == 'failure' || (needs.publish.result == 'skipped' && needs.version-check.outputs.publish == 'yes'))
     permissions:
       contents: read
       actions: write
     uses: Mavergreen/shipyard/.github/workflows/retry-release.yml@v1
     with:
-      version: ${{ needs.ver.outputs.version }}
+      version: ${{ needs.version-check.outputs.version }}
       publish-result: ${{ needs.publish.result }}
-      publishing: ${{ needs.ver.outputs.publish }}
+      publishing: ${{ needs.version-check.outputs.publish }}
 
   required:
     name: required (release)
     if: always()
-    needs: [ver, version-check, conventions, build, on-mavericks, modern-smoke, scan, publish, retry]
+    needs: [version-check, conventions, build, on-mavericks, modern-smoke, scan, publish, retry]
     runs-on: ubuntu-latest
     steps:
       - uses: Mavergreen/shipyard/.github/actions/required-gate@v1
