@@ -4,11 +4,13 @@
  * exactly one verdict line on stdout: accept, untrusted, denied or store-broken. It writes nothing
  * to stderr itself, so whatever is there came from libcrypto.
  *
- *   trust-consumer-driver [-CAfile FILE [-defaults]] [-dane-ee] [-twice] CHAIN.pem
+ *   trust-consumer-driver [-CAfile FILE [-defaults]] [-dane-ee] [-always-ok] [-twice] CHAIN.pem
  *
  * The store is libcrypto's default (X509_STORE_set_default_paths), or with -CAfile only that file,
  * or with -CAfile and -defaults that file first and then the defaults.
  * -dane-ee verifies through an SSL whose only TLSA record is DANE-EE 3 1 1 for the leaf's key.
+ * -always-ok verifies with a callback that lets every error pass, as node's TLS client does, and
+ * takes the verdict from the last error alone, as SSL_get_verify_result reports it.
  * -twice verifies, prints, waits for a line on stdin, then verifies again with a fresh store.
  */
 #include <stdio.h>
@@ -24,6 +26,14 @@
 static const char *cafile = NULL;
 static int dane_ee = 0;
 static int defaults_too = 0;
+static int always_ok = 0;
+
+static int let_pass(int ok, X509_STORE_CTX *ctx)
+{
+    (void)ok;
+    (void)ctx;
+    return 1;
+}
 
 static const char *verdict(int ok, int err)
 {
@@ -54,6 +64,8 @@ static const char *verify_once(X509 *leaf, STACK_OF(X509) *rest)
     if (!X509_STORE_CTX_init(ctx, store, leaf, rest))
         goto done;
     X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_SSL_SERVER);
+    if (always_ok)
+        X509_STORE_CTX_set_verify_cb(ctx, let_pass);
     if (dane_ee) {
         unsigned char *spki = NULL, md[EVP_MAX_MD_SIZE];
         unsigned int mdlen = 0;
@@ -73,6 +85,8 @@ static const char *verify_once(X509 *leaf, STACK_OF(X509) *rest)
         goto done;
     }
     ok = X509_verify_cert(ctx);
+    if (always_ok && ok > 0)
+        ok = X509_STORE_CTX_get_error(ctx) == X509_V_OK;
     v = verdict(ok, X509_STORE_CTX_get_error(ctx));
  done:
     ERR_clear_error();
@@ -98,6 +112,8 @@ int main(int argc, char **argv)
             defaults_too = 1;
         else if (strcmp(argv[i], "-dane-ee") == 0)
             dane_ee = 1;
+        else if (strcmp(argv[i], "-always-ok") == 0)
+            always_ok = 1;
         else if (strcmp(argv[i], "-twice") == 0)
             twice = 1;
         else

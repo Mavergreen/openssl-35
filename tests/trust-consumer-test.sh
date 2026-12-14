@@ -13,7 +13,8 @@
 #          against the copy) verifies each case's chain.pem for trust-case.test with
 #          $W/ca-certs/var/trust/system/current naming a copy of the case's outputs/ ($STORE, mode
 #          000 for unreadable=outputs, which is not run as root). Every case gives its verdict and
-#          its expect-stderr, and at least 17 run. Then its own cases:
+#          its expect-stderr, by default and under a verify callback that lets every error pass (as
+#          node's does), and at least 17 run. Then its own cases:
 #            - SSL_CERT_FILE, or SSL_CERT_DIR, naming 001's anchors adds nothing to 031's store;
 #            - a format-2 store reads as format 1 does, and its deny can name 001's leaf by tbs-sha256;
 #              that line in a format-1 store is malformed;
@@ -116,8 +117,12 @@ for d in "$TC"/consumer/*/; do
     chmod 000 "$STORE"
   fi
   run "$d/chain.pem"
-  chmod 755 "$STORE"
   want "$name" "$exp" "$(echo "$es" | sed "s|\\\$STORE|$STORE|")"
+  # spec: CONSUMER.md rule 5 -- the verdict holds under a callback that lets every error pass, as
+  #       node's TLS client's does: SSL_get_verify_result reports the last error set.
+  run -always-ok "$d/chain.pem"
+  chmod 755 "$STORE"
+  want "$name (a callback that lets every error pass)" "$exp" "$(echo "$es" | sed "s|\\\$STORE|$STORE|")"
   ran=$((ran + 1))
 done
 [ "$ran" -ge 17 ] || fail "only $ran consumer cases ran"
