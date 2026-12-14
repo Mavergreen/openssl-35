@@ -22,9 +22,11 @@ static int case_failed = 0;
 static void begin(const char *name) { current = name; case_failed = 0; }
 static void end(void) { if (!case_failed) printf("ok: %s\n", current); }
 
-static int fmt(const char *s) { return ossl_mgt_format_ok(s, strlen(s)); }
+static int fmt(const char *s) { return ossl_mgt_format(s, strlen(s)); }
 
-static int deny(const char *s, OSSL_MGT_DENY *d) { return ossl_mgt_deny_parse(s, strlen(s), d); }
+static int deny_v(const char *s, int format, OSSL_MGT_DENY *d) { return ossl_mgt_deny_parse(s, strlen(s), format, d); }
+
+static int deny(const char *s, OSSL_MGT_DENY *d) { return deny_v(s, 1, d); }
 
 static const char H64[] = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 static const char H40[] = "0123456789abcdef0123456789abcdef01234567";
@@ -40,15 +42,17 @@ static void unhex(const char *h, unsigned char *out, size_t n)
     }
 }
 
-static int malformed(const char *s)
+static int malformed_v(const char *s, int format)
 {
     OSSL_MGT_DENY d;
-    int r = deny(s, &d);
+    int r = deny_v(s, format, &d);
 
     if (r)
         ossl_mgt_deny_free(&d);
     return r == 0;
 }
+
+static int malformed(const char *s) { return malformed_v(s, 1) && malformed_v(s, 2); }
 
 static void mk(const char *path) { mkdir(path, 0755); }
 
@@ -71,7 +75,11 @@ int main(int argc, char **argv)
     CHECK(fmt("mavergreen-trust 1\n") == 1, "with LF");
     CHECK(fmt("mavergreen-trust 1") == 1, "at EOF");
     CHECK(fmt("mavergreen-trust 1\nanything\n") == 1, "later lines are not the format's");
-    CHECK(fmt("mavergreen-trust 2\n") == 0, "version 2");
+    CHECK(fmt("mavergreen-trust 2\n") == 2, "version 2");
+    CHECK(fmt("mavergreen-trust 2") == 2, "version 2 at EOF");
+    CHECK(fmt("mavergreen-trust 3\n") == 0, "version 3");
+    CHECK(fmt("mavergreen-trust 0\n") == 0, "version 0");
+    CHECK(fmt("mavergreen-trust 20\n") == 0, "version 20");
     CHECK(fmt("mavergreen-trust 1 \n") == 0, "trailing space");
     CHECK(fmt("mavergreen-trust 1\r\n") == 0, "CRLF");
     CHECK(fmt("mavergreen-trust 10\n") == 0, "version 10");
@@ -92,13 +100,35 @@ int main(int argc, char **argv)
     memset(other256, 0x5a, sizeof(other256));
     CHECK(deny(line, &d) == 1, "parses");
     CHECK(d.n_sha256 == 1 && d.n_sha1 == 1, "one of each");
-    CHECK(ossl_mgt_deny_has(&d, s256, NULL) == 1, "the sha256 is denied");
-    CHECK(ossl_mgt_deny_has(&d, NULL, s1) == 1, "the sha1 is denied");
-    CHECK(ossl_mgt_deny_has(&d, other256, NULL) == 0, "another digest is not");
+    CHECK(ossl_mgt_deny_has(&d, s256, NULL, NULL) == 1, "the sha256 is denied");
+    CHECK(ossl_mgt_deny_has(&d, NULL, s1, NULL) == 1, "the sha1 is denied");
+    CHECK(ossl_mgt_deny_has(&d, other256, NULL, NULL) == 0, "another digest is not");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256) == 0, "a sha256 line does not deny that tbs-sha256");
     ossl_mgt_deny_free(&d);
     snprintf(line, sizeof(line), "sha1 %s", H40);
     CHECK(deny(line, &d) == 1 && d.n_sha1 == 1, "a last line without LF");
     ossl_mgt_deny_free(&d);
+    end();
+
+    begin("deny: tbs-sha256 in format 2");
+    snprintf(line, sizeof(line), "sha256 %s\ntbs-sha256 %s\n", H64, "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a");
+    CHECK(deny_v(line, 2, &d) == 1, "parses");
+    CHECK(d.n_sha256 == 1 && d.n_tbs_sha256 == 1, "one sha256, one tbs-sha256");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, other256) == 1, "the tbs-sha256 is denied");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256) == 0, "a sha256 line does not deny that tbs-sha256");
+    CHECK(ossl_mgt_deny_has(&d, other256, NULL, NULL) == 0, "a tbs-sha256 line does not deny that sha256");
+    ossl_mgt_deny_free(&d);
+    snprintf(line, sizeof(line), "sha256 %s\nsha1 %s\n", H64, H40);
+    CHECK(deny_v(line, 2, &d) == 1 && d.n_tbs_sha256 == 0, "format 2 without tbs lines");
+    ossl_mgt_deny_free(&d);
+    snprintf(line, sizeof(line), "tbs-sha256 %s\n", H64);
+    CHECK(malformed_v(line, 1), "a tbs-sha256 line in a format-1 store");
+    snprintf(line, sizeof(line), "tbs-sha256 %.63s\n", H64);
+    CHECK(malformed_v(line, 2), "tbs-sha256 with 63 digits");
+    snprintf(line, sizeof(line), "tbs-sha256 %s\n", "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff");
+    CHECK(malformed_v(line, 2), "tbs-sha256 uppercase hex");
+    snprintf(line, sizeof(line), "tbs-sha1 %s\n", H40);
+    CHECK(malformed_v(line, 2), "tbs-sha1");
     end();
 
     begin("deny: malformed");
