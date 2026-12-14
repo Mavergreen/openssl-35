@@ -239,6 +239,7 @@ jobs:
             sh tests/default-trust-test.sh /usr/local/mavergreen/openssl35
             sh tests/config-dropin-test.sh /usr/local/mavergreen/openssl35
             sh tests/relocation-test.sh /usr/local/mavergreen/openssl35
+            sh tests/trust-consumer-test.sh /usr/local/mavergreen/openssl35
             [ -d /usr/local/mavergreen/etc/openssl35/openssl.cnf.d ] || { echo "the pkg's postinstall left no openssl.cnf.d"; exit 1; }
             sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35
             sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
@@ -288,7 +289,9 @@ jobs:
         run: sh tests/smoke-mavericks.sh "$V"
       - name: A consumer links the installed tree and runs
         run: sh tests/consumer-link-test.sh /usr/local/mavergreen/openssl35
-      - name: The keychain's anchors and the bundle together, through the installed tree
+      - name: ca-certs' consumer table, through a relocated copy of the installed tree
+        run: sh tests/trust-consumer-test.sh /usr/local/mavergreen/openssl35
+      - name: ca-certs' compiled trust, end to end through the installed tree
         # spec: tests/trust-keychain-test.sh usage -- macOS 11 and later want a password for admin
         #       trust writes, so here the test proves the read side and skips the writes; that one
         #       skip passes, and the writes are proven in on-target's 10.9 guest.

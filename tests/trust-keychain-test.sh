@@ -1,9 +1,14 @@
 #!/bin/sh
 # platform: macOS-only -- it writes admin-domain trust settings to this Mac's System keychain
 #   usage: sh tests/trust-keychain-test.sh [PREFIX]
-#          The keychain union on a real Mac (10.9 in the guest, arm64 macOS on the modern runner):
-#          libcrypto's default trust is the default file's certificates plus the keychain's anchors,
-#          and a keychain Deny vetoes every chain, whatever store. PREFIX is the openssl35 tree (the
+#          ca-certs' compiled trust on a real Mac (10.9 in the guest, arm64 macOS on the modern
+#          runner), end to end: a keychain trust setting reaches libcrypto through ca-certs'
+#          LaunchDaemon, which recompiles var/trust; libcrypto's default trust is the compiled
+#          anchors alone (SSL_CERT_FILE adds nothing), and a Deny vetoes every chain, whatever
+#          store. It skips (77) when ca-certs' compiled trust (/usr/local/mavergreen/ca-certs/var/trust)
+#          is not installed. After each trust write it waits, at most TRUST_COMPILE_SECONDS
+#          (test-only; default 30), for the build this process reads (var/trust/uid/<uid>/current,
+#          else var/trust/system/current) to change and then hold for two seconds. PREFIX is the openssl35 tree (the
 #          installed /usr/local/mavergreen/openssl35 in CI; default: the tree build/build.sh merged
 #          under $MAVERICKS_BUILD_ROOT, and a skip (77) when there is none). It needs root through
 #          `sudo -n` and skips (77) without it, never prompting. In a disposable copy of the tree's
@@ -13,22 +18,26 @@
 #          domain with `security add-trusted-cert -d` (scripted user-domain writes wedge
 #          SecurityAgent). macOS 11 and later want a password for admin trust writes, so there it
 #          writes nothing and needs no root: it proves only that a system anchor verifies with no
-#          bundle, that -no-CAstore drops it, and that SSL_CERT_FILE's bundle and the keychain's
-#          anchors work together, then skips (77) with a reason naming admin trust writes.
+#          bundle, that -no-CAstore drops it, that a root only in SSL_CERT_FILE's bundle is not
+#          trusted while the system's anchors stay, and the OneCRL check below, then skips (77) with
+#          a reason naming admin trust writes.
 #          Every `security` write runs as root under a watchdog that is root too, so a macOS that
 #          prompts fails fast instead of hanging; a signal waits for the write in flight to end
 #          (at most the watchdog). On EXIT, INT, TERM and HUP it removes every trust setting and
 #          certificate it added, by the fingerprints it recorded, then checks that none is left and
 #          that the admin domain's settings are as it found them; anything left over is named, with
 #          the command that removes it, and the test exits nonzero.
+#          On every Mac: an intermediate ca-certs blocks (OneCRL) and installs only as an admin
+#          Deny, its certificate in no keychain, is refused (error 28 at depth 0; QUEUE 8).
 #          On Mac OS X 10.x it proves, each against a baseline that fails without the keychain:
 #            a TrustAsRoot intermediate anchors without -partial_chain;
 #            a keychain-only root verifies (verify and s_client, SSL_CERT_FILE naming no file);
-#            SSL_CERT_FILE naming another bundle keeps the keychain's anchors;
+#            SSL_CERT_FILE naming another bundle changes nothing;
 #            `verify -CAfile X -no-CApath -no-CAstore` gets no keychain anchors;
 #            a Deny on an intermediate the server sends vetoes (error 28 at depth 1);
-#            a Deny vetoes a root that is also in SSL_CERT_FILE's bundle (error 28 at depth 2);
-#            `verify -CAfile <that root> -no-CApath -no-CAstore` gets the veto too;
+#            a Deny on the root takes it out of the anchors (error 20 at depth 1: no copy to veto);
+#            `verify -CAfile <that root> -no-CApath -no-CAstore` supplies a copy, and the veto names it;
+#            a root only in SSL_CERT_FILE's bundle is not trusted (error 20 at depth 1);
 #            and a DANE-EE (3 1 1) match, which needs no anchor at all, is vetoed by a Deny on the
 #            leaf (s_client).
 set -eu
@@ -53,6 +62,8 @@ eval "$ENVSH"
 TREE_ARCHES="$("$LIPO" -archs "$P/bin/openssl")" || fail "$LIPO cannot read $P/bin/openssl"
 TREE_ARCHES="$(echo $TREE_ARCHES)"
 case " $TREE_ARCHES " in *" $HA "*) ;; *) skip "this $HA host executes none of the tree's arches ($TREE_ARCHES)" ;; esac
+MGCA=/usr/local/mavergreen/ca-certs
+[ -d "$MGCA/var/trust" ] || skip "ca-certs' compiled trust is not installed (no $MGCA/var/trust)"
 # spec: ca-certs docs/TRUST-POLICY.md #10 -- from macOS 11 (Darwin 20) an unattended admin trust
 #       change needs a password, which a test never gives.
 MODERN=""; [ "$(uname -r | cut -d. -f1)" -lt 20 ] || MODERN=1
@@ -197,14 +208,38 @@ for c in root inter leaf; do
 done
 security dump-trust-settings -d > "$T/ts-before" 2>&1 || :
 
+# spec: ca-certs CONSUMER.md rules 1 and 7 -- the LaunchDaemon recompiles on a trust change, and a
+#       process reads its uid's build when there is one, else the system's.
+build_read() {
+  b="$MGCA/var/trust/uid/$(id -u)/current"
+  [ -e "$b" ] || b="$MGCA/var/trust/system/current"
+  readlink "$b" 2> /dev/null || echo none
+}
+compiled() { # what: waits for the build read to change from $before, then to hold for 2s
+  # platform: the LaunchDaemon may publish more than once for one write; a build that has held
+  #           for two polls is the one this write produced.
+  i=0; last="$before"; held=0
+  while :; do
+    now="$(build_read)"
+    if [ "$now" != "$before" ] && [ "$now" = "$last" ]; then held=$((held + 1)); else held=0; fi
+    [ "$held" -lt 2 ] || break
+    last="$now"
+    [ "$i" -lt "${TRUST_COMPILE_SECONDS:-30}" ] || fail "ca-certs did not recompile and settle within ${TRUST_COMPILE_SECONDS:-30}s of $1"
+    sleep 1; i=$((i + 1))
+  done
+}
 trust() { # result cert
   case " $added " in *" $2 "*) ;; *) added="$added $2" ;; esac
+  before="$(build_read)"
   watch add-trusted-cert -d -r "$1" -k "$KC" "$T/$2.pem" > "$T/log" 2>&1 \
     || fail "security add-trusted-cert -d -r $1 $2 (refused, or no answer in ${WATCHDOG}s): $(cat "$T/log")"
+  compiled "add-trusted-cert -r $1 $2"
 }
 untrust() {
+  before="$(build_read)"
   watch remove-trusted-cert -d "$T/$1.pem" > "$T/log" 2>&1 \
     || fail "security remove-trusted-cert -d $1 (refused, or no answer in ${WATCHDOG}s): $(cat "$T/log")"
+  compiled "remove-trusted-cert $1"
 }
 
 cat "$T/leaf.pem" "$T/inter.pem" > "$T/served.pem"
@@ -238,6 +273,15 @@ export SSL_CERT_FILE="$T/ca-certs-absent.pem"
 if vfy; then fail "with no bundle and nothing in the keychain, the chain verified: $(cat "$T/out")"; fi
 want_err "baseline: nothing in the keychain, no bundle: verify fails" '^error 20 at 1 depth'
 
+# spec: .superpowers/QUEUE.md 8 -- ca-certs installs OneCRL's blocked intermediates as admin Deny
+#       settings without adding them to a keychain; the compiled deny list holds them all.
+BLK="$MGCA/share/ca-certs/blocked/004517C469AE2ED067D29F67597844612D3A2E4E.pem"
+[ -f "$BLK" ] || fail "ca-certs has no blocked intermediate at $BLK"
+if "$O" verify -purpose any "$BLK" > "$T/out" 2>&1; then
+  fail "an intermediate ca-certs blocks verified: $(cat "$T/out")"
+fi
+want_err "an intermediate ca-certs blocks, in no keychain, is refused (QUEUE 8)" '^error 28 at 0 depth'
+
 if [ -n "$MODERN" ]; then
   # spec: tests/trust-keychain-test.sh usage -- with no admin writes, what remains provable is the
   #       read side: macOS's own anchors reach libcrypto, and the bundle still joins them.
@@ -253,10 +297,10 @@ if [ -n "$MODERN" ]; then
   fi
   want_err "verify -CAfile X -no-CApath -no-CAstore gets no keychain anchors" '^error 18 at 0 depth'
   export SSL_CERT_FILE="$T/root.pem"
-  vfy || fail "the root in SSL_CERT_FILE did not verify: $(cat "$T/out")"
-  want_ok "SSL_CERT_FILE's bundle verifies its own chain"
-  "$O" verify "$T/sys.pem" > "$T/out" 2>&1 || fail "SSL_CERT_FILE naming a bundle dropped the keychain's anchors: $(cat "$T/out")"
-  want_ok "SSL_CERT_FILE naming a bundle keeps the keychain's anchors"
+  if vfy; then fail "a root only in SSL_CERT_FILE's bundle was trusted: $(cat "$T/out")"; fi
+  want_err "a root only in SSL_CERT_FILE's bundle is not trusted" '^error 20 at 1 depth'
+  "$O" verify "$T/sys.pem" > "$T/out" 2>&1 || fail "SSL_CERT_FILE naming a bundle dropped the system's anchors: $(cat "$T/out")"
+  want_ok "SSL_CERT_FILE naming a bundle changes nothing for the system's anchors"
   skip "admin trust writes: macOS $(sw_vers -productVersion) wants a password for them, so TrustAsRoot, keychain-only roots and the Deny veto are proven in the 10.9 guest"
 fi
 
@@ -271,7 +315,7 @@ want_ok "a keychain-only root verifies (openssl verify, SSL_CERT_FILE names no f
 cli || fail "s_client did not verify against a keychain-only root: $(cat "$T/out")"
 want_ok "a keychain-only root verifies (s_client)"
 SSL_CERT_FILE="$T/other.pem" vfy || fail "SSL_CERT_FILE naming another bundle dropped the keychain's anchors: $(cat "$T/out")"
-want_ok "SSL_CERT_FILE naming another bundle keeps the keychain's anchors"
+want_ok "SSL_CERT_FILE naming another bundle changes nothing"
 if vfy -CAfile "$T/other.pem" -no-CApath -no-CAstore; then
   fail "verify -CAfile <another root> -no-CApath -no-CAstore used the keychain's anchors: $(cat "$T/out")"
 fi
@@ -286,10 +330,13 @@ if vfy; then fail "verify passed an intermediate the keychain denies: $(cat "$T/
 want_err "a Deny on the intermediate vetoes (verify)" '^error 28 at 1 depth'
 untrust inter
 
-vfy || fail "baseline: the root in SSL_CERT_FILE did not verify: $(cat "$T/out")"
+vfy || fail "baseline: the keychain-only root did not verify: $(cat "$T/out")"
 trust deny root
-if vfy; then fail "a root the keychain denies verified from SSL_CERT_FILE's bundle: $(cat "$T/out")"; fi
-want_err "a Deny vetoes a root that is also in SSL_CERT_FILE's bundle" '^error 28 at 2 depth'
+# spec: CONSUMER.md rules 4-5 -- a denied root is in no anchors file, and the server does not send
+#       it, so the chain stops at the intermediate: refused as untrusted, since there is no copy of
+#       the root to veto. Given a copy (-CAfile, below), the veto names it.
+if vfy; then fail "a root the keychain denies verified: $(cat "$T/out")"; fi
+want_err "a Deny on the root takes it out of the anchors" '^error 20 at 1 depth'
 if vfy -CAfile "$T/root.pem" -no-CApath -no-CAstore; then
   fail "verify -CAfile <denied root> -no-CApath -no-CAstore escaped the veto: $(cat "$T/out")"
 fi
@@ -299,6 +346,8 @@ want_err "verify -CAfile X -no-CApath -no-CAstore still gets the veto" '^error 2
 #       gets the veto. SSL_CERT_FILE names no file and the keychain anchors none of this chain, so
 #       only the TLSA record can verify it.
 untrust root
+if vfy; then fail "a root only in SSL_CERT_FILE's bundle was trusted: $(cat "$T/out")"; fi
+want_err "a root only in SSL_CERT_FILE's bundle is not trusted" '^error 20 at 1 depth'
 export SSL_CERT_FILE="$T/ca-certs-absent.pem"
 spki="$("$O" x509 -in "$T/leaf.pem" -noout -pubkey | "$O" pkey -pubin -outform DER | "$O" dgst -sha256 -hex | sed 's/^.*= *//')"
 [ -n "$spki" ] || fail "cannot hash the leaf's public key"

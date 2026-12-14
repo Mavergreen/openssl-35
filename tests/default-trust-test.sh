@@ -1,7 +1,8 @@
 #!/bin/sh
 # platform: host-agnostic
 #   usage: sh tests/default-trust-test.sh [PREFIX]
-#          With ca-certs absent, default verification fails closed while -CAfile still works. PREFIX
+#          With ca-certs absent (an empty ca-certs beside the copy: no compiled trust), default
+#          verification fails closed while -CAfile still works. PREFIX
 #          is the openssl35 tree (the installed /usr/local/mavergreen/openssl35 in the guest;
 #          default: the tree build/build.sh merged under $MAVERICKS_BUILD_ROOT, and a skip (77) when
 #          there is none). On any host: libcrypto's compiled-in OPENSSLDIR is the product's own
@@ -68,6 +69,12 @@ case " $TREE_ARCHES " in *" $HA "*) ;; *) skip "this $HA host executes none of t
 for v in $(env | sed -n 's/^\(DYLD_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 C="$T/openssl35"
 mkdir -p "$C" || fail "cannot create $C"
+# spec: patches/0002-mavergreen-trust-libcrypto.patch -- a tree libcrypto finds itself in reads the
+#       ca-certs beside it when there is one, else /usr/local/mavergreen/ca-certs. An empty sibling
+#       (no var/trust) gives OpenSSL's default trust, which is what this test is about, whatever the
+#       host has installed, provided no one else can write it (0002 applies 0004's rule);
+#       libcrypto says so in one stderr line on macOS.
+mkdir -p "$T/ca-certs" && chmod go-w "$T/ca-certs" || fail "cannot create $T/ca-certs, writable by no one else"
 for d in bin lib etc; do cp -R "$P/$d" "$C/$d" || fail "cannot copy $P/$d"; done
 rm -f "$C/etc/ssl/cert.pem"
 OPENSSL_CONF="$C/etc/ssl/openssl.cnf"; SSL_CERT_FILE="$C/etc/ssl/cert.pem"; SSL_CERT_DIR="$C/etc/ssl/certs"
