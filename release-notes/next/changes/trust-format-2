@@ -1,0 +1,1 @@
+openssl35 also reads ca-certs' next trust format, which can deny a certificate by its signed contents, so a re-encoded copy of a denied certificate stays denied.
