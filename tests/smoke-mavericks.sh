@@ -1,8 +1,8 @@
 #!/bin/sh
 # platform: macOS-only -- runs the installed pkg and the unpacked standalone archive on two hosts: 10.9 x86_64,
-#           in the on-target job's guest, and macos-26 arm64, in the modern-smoke job
+#           in the on-mavericks job's guest, and macos-26 arm64, in the modern-smoke job
 #   usage: sh tests/smoke-mavericks.sh VERSION
-#          The on-target and modern-smoke jobs' smoke, after each installs ca-certs and this run's
+#          The on-mavericks and modern-smoke jobs' smoke, after each installs ca-certs and this run's
 #          openssl35-VERSION.pkg. Nothing here may assume 10.9 or x86_64: the same checks prove the arm64
 #          slice.
 #          Each check reports ok or not ok, and any not ok exits 1:
@@ -25,7 +25,7 @@
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -le 1 ] || { echo "usage: smoke-mavericks.sh VERSION" >&2; exit 2; }
-[ $# -eq 1 ] || { echo "smoke-mavericks: skipped: no VERSION; the on-target job passes the one it installed"; exit 77; }
+[ $# -eq 1 ] || { echo "smoke-mavericks: skipped: no VERSION; the on-mavericks job passes the one it installed"; exit 77; }
 V="$1"
 case "$V" in
   *-mavericks.*) UPV="${V%-mavericks.*}" ;;

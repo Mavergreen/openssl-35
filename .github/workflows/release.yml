@@ -26,7 +26,7 @@ concurrency:
                 && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# platform: upstream's Makefile names its build tree by absolute path, and the on-target guest and
+# platform: upstream's Makefile names its build tree by absolute path, and the on-mavericks guest and
 #           modern-smoke run make test in the tree build hands them, so all three unpack it at one
 #           path every host can create; $RUNNER_TEMP is /home/runner/... on Linux, /Users/runner/... on macOS
 env:
@@ -80,7 +80,7 @@ jobs:
           publish: ${{ steps.ver.outputs.release }}
           require-jobs: |
             build
-            on-target
+            on-mavericks
 
   version-check:
     needs: ver
@@ -171,7 +171,7 @@ jobs:
       - name: The build must not have written into the source tree
         run: sh "$SHIPYARD_SCRIPTS/assert-tree-clean.sh"
 
-  on-target:
+  on-mavericks:
     needs: [ver, build]
     if: >-
       needs.ver.outputs.reuse == '' &&
@@ -282,7 +282,7 @@ jobs:
       - name: ca-certs' compiled trust, end to end through the installed tree
         # spec: tests/trust-keychain-test.sh usage -- macOS 11 and later want a password for admin
         #       trust writes, so here the test proves the read side and skips the writes; that one
-        #       skip passes, and the writes are proven in on-target's 10.9 guest.
+        #       skip passes, and the writes are proven in on-mavericks's 10.9 guest.
         run: |
           rc=0
           sh tests/trust-keychain-test.sh /usr/local/mavergreen/openssl35 > "$RUNNER_TEMP/trust.log" 2>&1 || rc=$?
@@ -313,7 +313,7 @@ jobs:
       SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
 
   publish:
-    needs: [ver, version-check, build, on-target, modern-smoke, scan]
+    needs: [ver, version-check, build, on-mavericks, modern-smoke, scan]
     if: needs.ver.outputs.publish == 'yes'
     permissions:
       contents: write
@@ -339,7 +339,7 @@ jobs:
   required:
     name: required (release)
     if: always()
-    needs: [ver, version-check, conventions, build, on-target, modern-smoke, scan, publish, retry]
+    needs: [ver, version-check, conventions, build, on-mavericks, modern-smoke, scan, publish, retry]
     runs-on: ubuntu-latest
     steps:
       - uses: Mavergreen/shipyard/.github/actions/required-gate@v1

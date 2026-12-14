@@ -176,7 +176,7 @@ test_arm64_target() {
   has configure "pwd=$MBR/openssl35/arm64"
 }
 
-# spec: release.yml on-target -- the guest runs make test in the x86_64 build tree, packed with the
+# spec: release.yml on-mavericks -- the guest runs make test in the x86_64 build tree, packed with the
 #       source; a later slice that re-extracted or re-patched that source would leave it newer than
 #       x86_64's configdata.pm, and make would reconfigure and stop.
 test_given_source_untouched() {

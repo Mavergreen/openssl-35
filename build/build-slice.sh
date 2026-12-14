@@ -52,7 +52,7 @@ CFLAGS="$CFLAGS -O3"; export CFLAGS
 SOURCE_DATE_EPOCH="$(sh "$SHIPYARD/source-date-epoch.sh")" || die "no SOURCE_DATE_EPOCH (see above)"
 export SOURCE_DATE_EPOCH
 
-# spec: release.yml on-target -- build.sh extracts and patches the source once and hands it to every
+# spec: release.yml on-mavericks -- build.sh extracts and patches the source once and hands it to every
 #       slice in OPENSSL_SRC: a slice that re-extracted it would leave an earlier slice's build tree
 #       older than its source, and make there would reconfigure. Alone, a slice fetches its own.
 if [ -n "${OPENSSL_SRC:-}" ]; then

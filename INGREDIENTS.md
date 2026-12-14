@@ -8,9 +8,9 @@ Everything baked into the shipped artifacts, and how a change to it reaches a re
 | OpenSSL 3.5 (own upstream) | `UPSTREAM_VERSION` | ✅ `github-releases` on `openssl/openssl` (`^openssl-(?<version>.+)$`), capped to `<3.6` | `release.yml` on push to main cuts `-mavericks.1` |
 | clang22 (the compiler: shipyard's `cc-env.sh` gives each slice its `--target`, floor and SDK; on x86_64 clang22's `clang.cfg` links Recaulk into what ships, and arm64 links with clang22's `ld64.lld`) | `components/clang22/version` | ✅ `github-releases` on `Mavergreen/clang-22`, `-mavericks.N` versioning | repackage |
 | Sparkle framework (in the updater), the updater's sources and the packaging scripts | shipyard (`Mavergreen/shipyard@v1`) | ✅ the github-actions manager tracks the `@v1` uses in the workflows | `@v1` moves without a pin change, so nothing repackages by itself |
-| ca-certs (CI only: the on-target job installs it in the 10.9 guest before this pkg, which `--requires ca-certs`, so `tests/smoke-mavericks.sh`'s `s_client` verifies against its bundle; nothing of it ships) | `components/ca-certs/version` | ✅ `github-releases` on `Mavergreen/ca-certs`, `-mavericks.N` versioning | no release: nothing shipped changes |
-| make (CI only: the on-target job installs it in the 10.9 guest, which has no Command Line Tools and so no working make, for upstream's `make test`; nothing of it ships) | `components/make/version` | ✅ `github-releases` on `Mavergreen/make`, `-mavericks.N` versioning | no release: nothing shipped changes |
-| longboat (CI only: the on-target job installs it in the 10.9 guest and runs `longboat sdk install 10.9`, which clang22's pkg requires for `tests/consumer-link-test.sh`; nothing of it ships) | `components/longboat/version` | ✅ `github-releases` on `Mavergreen/longboat`, `YYYYMMDD.N` versioning | no release: nothing shipped changes |
+| ca-certs (CI only: the on-mavericks job installs it in the 10.9 guest before this pkg, which `--requires ca-certs`, so `tests/smoke-mavericks.sh`'s `s_client` verifies against its bundle; nothing of it ships) | `components/ca-certs/version` | ✅ `github-releases` on `Mavergreen/ca-certs`, `-mavericks.N` versioning | no release: nothing shipped changes |
+| make (CI only: the on-mavericks job installs it in the 10.9 guest, which has no Command Line Tools and so no working make, for upstream's `make test`; nothing of it ships) | `components/make/version` | ✅ `github-releases` on `Mavergreen/make`, `-mavericks.N` versioning | no release: nothing shipped changes |
+| longboat (CI only: the on-mavericks job installs it in the 10.9 guest and runs `longboat sdk install 10.9`, which clang22's pkg requires for `tests/consumer-link-test.sh`; nothing of it ships) | `components/longboat/version` | ✅ `github-releases` on `Mavergreen/longboat`, `YYYYMMDD.N` versioning | no release: nothing shipped changes |
 
 The three CI-only pins stay out of the repackage caller's `paths:`, so a bump re-runs CI and
 releases nothing.
@@ -130,7 +130,7 @@ the trust **ca-certs compiles** (ca-certs' `share/ca-certs/trust-cases/CONSUMER.
   (macOS, in the 10.9 guest and on the modern runner) runs ca-certs' consumer table, from the installed
   `share/ca-certs/trust-cases`, through a relocated copy whose sibling `ca-certs` names each case, plus
   `SSL_CERT_FILE`/`SSL_CERT_DIR` adding nothing, `-CAfile`, DANE-EE, uid over system, ca-certs absent,
-  and one process keeping its first build. `tests/trust-keychain-test.sh` (on-target) writes
+  and one process keeping its first build. `tests/trust-keychain-test.sh` (on-mavericks) writes
   admin-domain trust settings, waits for ca-certs' LaunchDaemon to recompile, and proves anchors and
   the veto through `openssl verify` and `s_client`; on every Mac it also refuses a OneCRL
   intermediate ca-certs blocks (QUEUE 8).
