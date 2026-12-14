@@ -335,13 +335,15 @@ jobs:
 
   retry:
     needs: [ver, publish]
-    if: always() && needs.publish.result == 'failure'
+    if: always() && (needs.publish.result == 'failure' || (needs.publish.result == 'skipped' && needs.ver.outputs.publish == 'yes'))
     permissions:
       contents: read
       actions: write
     uses: Mavergreen/shipyard/.github/workflows/retry-release.yml@v1
     with:
       version: ${{ needs.ver.outputs.version }}
+      publish-result: ${{ needs.publish.result }}
+      publishing: ${{ needs.ver.outputs.publish }}
 
   required:
     name: required (release)
