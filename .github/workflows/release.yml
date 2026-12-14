@@ -192,13 +192,9 @@ jobs:
       - name: The pinned longboat, clang22, make and ca-certs pkgs, and shipyard, for the guest
         run: |
           set -eu
-          d=.ci/pkgs; mkdir -p "$d"
           pin() { tr -d '[:space:]' < "components/$1/version"; }
-          lb="$(pin longboat)"; cl="$(pin clang22)"; mk="$(pin make)"; ca="$(pin ca-certs)"
-          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" longboat "$lb" "longboat-$lb.pkg" "$d"
-          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" clang-22 "$cl" "mavericks-clang-22-native-$cl.pkg" "$d"
-          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" make "$mk" "make-$mk.pkg" "$d"
-          sh "$SHIPYARD_SCRIPTS/fetch-release-pkg.sh" ca-certs "$ca" "ca-certs-$ca.pkg" "$d"
+          sh "$SHIPYARD_SCRIPTS/install-products.sh" --fetch-to .ci/pkgs \
+            "longboat@$(pin longboat)" "clang22@$(pin clang22)" "make@$(pin make)" "ca-certs@$(pin ca-certs)"
           cp -R "$(dirname "$SHIPYARD_SCRIPTS")" .ci/shipyard
       - name: On Mac OS X 10.9, upstream's make test on the x86_64 build, then the pkg installed and smoked
         uses: Mavergreen/mavericks-vm@v1
@@ -216,15 +212,7 @@ jobs:
           run: |
             sw_vers
             sudo -n true || { echo "the guest's user cannot sudo without a password, and installer needs root"; exit 1; }
-            lb="$(tr -d '[:space:]' < components/longboat/version)"
-            cl="$(tr -d '[:space:]' < components/clang22/version)"
-            mk="$(tr -d '[:space:]' < components/make/version)"
-            ca="$(tr -d '[:space:]' < components/ca-certs/version)"
-            sudo installer -pkg ".ci/pkgs/longboat-$lb.pkg" -target /
-            sudo /usr/local/mavergreen/longboat/bin/longboat sdk install 10.9
-            sudo installer -pkg ".ci/pkgs/mavericks-clang-22-native-$cl.pkg" -target /
-            sudo installer -pkg ".ci/pkgs/make-$mk.pkg" -target /
-            sudo installer -pkg ".ci/pkgs/ca-certs-$ca.pkg" -target /
+            sh .ci/pkgs/install.sh || exit 1
             sh "$SHIPYARD_SCRIPTS/fetch_clang22.sh" "$PWD/components/clang22"
             sh "$SHIPYARD_SCRIPTS/fetch_sdk.sh" --arch x86_64
             mkdir -p "$MAVERICKS_BUILD_ROOT"
