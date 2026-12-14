@@ -33,7 +33,7 @@ releases nothing.
 
 ## Trust
 
-- trust: keychain-union: tests/trust-keychain-test.sh
+- trust: mavergreen-trust 1 and 2: tests/trust-consumer-test.sh
 
 ## Conformance deviations
 
