@@ -1,0 +1,508 @@
+--- a/crypto/x509/build.info
++++ b/crypto/x509/build.info
+@@ -6,6 +6,7 @@
+         x509name.c x509_v3.c x509_ext.c x509_att.c \
+         x509_meth.c x509_lu.c x_all.c x509_txt.c \
+         x509_trust.c by_file.c by_dir.c by_store.c x509_vpm.c \
++        x509_mavergreen_trust.c mavergreen_trust_core.c \
+         x_crl.c t_crl.c x_req.c t_req.c x_x509.c t_x509.c \
+         x_pubkey.c x_x509a.c x_attrib.c x_exten.c x_name.c \
+         v3_bcons.c v3_bitst.c v3_conf.c v3_extku.c v3_ia5.c v3_utf8.c v3_lib.c \
+--- a/crypto/x509/by_dir.c
++++ b/crypto/x509/by_dir.c
+@@ -88,8 +88,16 @@
+     switch (cmd) {
+     case X509_L_ADD_DIR:
+         if (argl == X509_FILETYPE_DEFAULT) {
+-            const char *dir = ossl_safe_getenv(X509_get_default_cert_dir_env());
++            const char *dir;
++            int mgt = ossl_x509_mavergreen_trust_state();
+ 
++            /*
++             * openssl-35: with ca-certs' compiled trust installed (or broken), SSL_CERT_DIR and
++             * the default directory add nothing; the file lookup loads the compiled anchors.
++             */
++            if (mgt != 0)
++                return mgt > 0;
++            dir = ossl_safe_getenv(X509_get_default_cert_dir_env());
+             if (dir)
+                 ret = add_cert_dir(ld, dir, X509_FILETYPE_PEM);
+             else
+--- a/crypto/x509/by_file.c
++++ b/crypto/x509/by_file.c
+@@ -15,6 +15,7 @@
+ #include <openssl/buffer.h>
+ #include <openssl/x509.h>
+ #include <openssl/pem.h>
++#include "crypto/x509.h"
+ #include "x509_local.h"
+ 
+ static int by_file_ctrl(X509_LOOKUP *ctx, int cmd, const char *argc,
+@@ -53,6 +54,17 @@
+     switch (cmd) {
+     case X509_L_FILE_LOAD:
+         if (argl == X509_FILETYPE_DEFAULT) {
++            /*
++             * openssl-35: with ca-certs' compiled trust installed, default trust is its anchors
++             * and nothing else: SSL_CERT_FILE and the default file are not read. A broken store
++             * loads nothing. Without ca-certs, upstream's default below.
++             */
++            int mgt = ossl_x509_mavergreen_trust_add_anchors(ctx->store_ctx, libctx, propq);
++
++            if (mgt != 0) {
++                ok = mgt > 0;
++                break;
++            }
+             file = ossl_safe_getenv(X509_get_default_cert_file_env());
+             if (file)
+                 ok = (X509_load_cert_crl_file_ex(ctx, file, X509_FILETYPE_PEM,
+--- a/crypto/x509/x509_mavergreen_trust.c
++++ b/crypto/x509/x509_mavergreen_trust.c
+@@ -0,0 +1,350 @@
++/*
++ * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
++ * Apache License 2.0.
++ *
++ * libcrypto reads the trust ca-certs compiles (ca-certs' share/ca-certs/trust-cases/CONSUMER.md,
++ * format `mavergreen-trust 1`). With it installed, default trust is its anchors
++ * (keychain-anchors.pem and bundle-anchors.pem) and nothing else, and a certificate in its deny
++ * list vetoes every chain it is in, through any store. A store that cannot be read, or is not
++ * well-formed, trusts nothing and fails every verification, with one line on stderr naming the
++ * path. Without ca-certs (no var/trust) libcrypto's trust is upstream's, with one line on stderr
++ * saying so on macOS. The store is read once per process: a trust change reaches a running process
++ * after it restarts.
++ *
++ * ca-certs is /usr/local/mavergreen/ca-certs, except that a tree libcrypto found itself in
++ * (patches/0004-darwin-relocatable-dirs.patch: T/etc/ssl) uses T's sibling ca-certs when that
++ * exists and passes 0004's rule for the tree: the directory holding T, ca-certs, and ca-certs/var
++ * and ca-certs/var/trust when they exist, are each a directory and not a symlink, owned by root or
++ * by T's owner, and writable by neither group nor others. A sibling that fails is not read, and
++ * ca-certs is the host's. For the installed product both are the same directory.
++ */
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <openssl/err.h>
++#include <openssl/evp.h>
++#include <openssl/objects.h>
++#include <openssl/pem.h>
++#include <openssl/x509.h>
++#include <openssl/x509_vfy.h>
++#include "internal/common.h"
++#include "internal/cryptlib.h"
++#include "internal/thread_once.h"
++#include "crypto/x509.h"
++#include "x509_local.h"
++#include "mavergreen_trust_core.h"
++
++#define MGT_ROOT "/usr/local/mavergreen/ca-certs"
++#define MGT_MAX_FILE (64 * 1024 * 1024)
++
++typedef struct {
++    unsigned char *der;
++    long len;
++} MGT_ANCHOR;
++
++static CRYPTO_ONCE mgt_once = CRYPTO_ONCE_STATIC_INIT;
++static int mgt_state = OSSL_MGT_BROKEN;
++static MGT_ANCHOR *mgt_anchors = NULL;
++static size_t mgt_n_anchors = 0;
++static OSSL_MGT_DENY mgt_deny;
++
++static void mgt_say(const char *path, const char *why)
++{
++#ifndef OPENSSL_NO_STDIO
++    fprintf(stderr, "openssl35: %s: %s; trusting nothing\n", path, why);
++#endif
++}
++
++/* 0004's rule: a directory, not a symlink, owned by root or owner, not group- or other-writable. */
++static int mgt_dir_safe(const char *path, uid_t owner, int optional)
++{
++    struct stat st;
++
++    if (lstat(path, &st) != 0)
++        return optional && errno == ENOENT;
++    return S_ISDIR(st.st_mode) && (st.st_uid == 0 || st.st_uid == owner)
++        && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
++}
++
++/* ca-certs' prefix: T's sibling when libcrypto found itself in a tree T and it is safe, else MGT_ROOT. */
++static void mgt_root(char *out, size_t outlen)
++{
++    const char *dir = ossl_get_openssldir();
++    static const char suffix[] = "/etc/ssl";
++    char t[PATH_MAX], sub[PATH_MAX];
++    struct stat st;
++    size_t n;
++    char *slash;
++    uid_t owner;
++
++    OPENSSL_strlcpy(out, MGT_ROOT, outlen);
++    if (dir == NULL || (n = strlen(dir)) <= sizeof(suffix) - 1 || n >= sizeof(t)
++        || strcmp(dir + n - (sizeof(suffix) - 1), suffix) != 0)
++        return;
++    OPENSSL_strlcpy(t, dir, n - (sizeof(suffix) - 1) + 1);
++    if (stat(t, &st) != 0)
++        return;
++    owner = st.st_uid;
++    if ((slash = strrchr(t, '/')) == NULL)
++        return;
++    *slash = '\0';
++    if (lstat(t[0] == '\0' ? "/" : t, &st) != 0 || !mgt_dir_safe(t[0] == '\0' ? "/" : t, owner, 0))
++        return;
++    if (OPENSSL_strlcat(t, "/ca-certs", sizeof(t)) >= sizeof(t))
++        return;
++    if (lstat(t, &st) != 0)
++        return;
++    if (!mgt_dir_safe(t, owner, 0))
++        return;
++    if (BIO_snprintf(sub, sizeof(sub), "%s/var", t) <= 0 || !mgt_dir_safe(sub, owner, 1)
++        || BIO_snprintf(sub, sizeof(sub), "%s/var/trust", t) <= 0 || !mgt_dir_safe(sub, owner, 1))
++        return;
++    OPENSSL_strlcpy(out, t, outlen);
++}
++
++/* The whole of path in a NUL-terminated buffer. 1, or 0 when it cannot be read. */
++static int mgt_slurp(const char *path, char **buf, size_t *len)
++{
++    FILE *f = fopen(path, "rb");
++    size_t cap = 4096, n = 0, r;
++    char *b = NULL, *nb;
++
++    if (f == NULL)
++        return 0;
++    for (;;) {
++        if ((nb = OPENSSL_realloc(b, cap + 1)) == NULL)
++            goto bad;
++        b = nb;
++        r = fread(b + n, 1, cap - n, f);
++        n += r;
++        if (n < cap)
++            break;
++        if (cap >= MGT_MAX_FILE)
++            goto bad;
++        cap *= 2;
++    }
++    if (ferror(f))
++        goto bad;
++    fclose(f);
++    b[n] = '\0';
++    *buf = b;
++    *len = n;
++    return 1;
++ bad:
++    fclose(f);
++    OPENSSL_free(b);
++    return 0;
++}
++
++/* Appends every certificate in a PEM file to mgt_anchors. 1, or 0 when it cannot be read or parsed. */
++static int mgt_load_anchors(const char *path)
++{
++    BIO *in;
++    X509 *x;
++    int ok = 1;
++    unsigned long e;
++
++    if ((in = BIO_new_file(path, "rb")) == NULL)
++        return 0;
++    ERR_set_mark();
++    while ((x = PEM_read_bio_X509(in, NULL, NULL, NULL)) != NULL) {
++        MGT_ANCHOR *na = OPENSSL_realloc(mgt_anchors, (mgt_n_anchors + 1) * sizeof(*na));
++        unsigned char *der = NULL;
++        int len = i2d_X509(x, &der);
++
++        X509_free(x);
++        if (na == NULL || len <= 0) {
++            OPENSSL_free(der);
++            if (na != NULL)
++                mgt_anchors = na;
++            ok = 0;
++            break;
++        }
++        mgt_anchors = na;
++        mgt_anchors[mgt_n_anchors].der = der;
++        mgt_anchors[mgt_n_anchors].len = len;
++        mgt_n_anchors++;
++    }
++    /*
++     * The loop ends at the end of the file (no start line, and the file read to its end), at a
++     * block that does not parse, or at a read error (a directory, EIO), which is not the end.
++     */
++    e = ERR_peek_last_error();
++    if (ok && (ERR_count_to_mark() == 0 || e == 0
++               || !(ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE)
++               || BIO_eof(in) != 1))
++        ok = 0;
++    ERR_pop_to_mark();
++    BIO_free(in);
++    return ok;
++}
++
++static void mgt_clear(void)
++{
++    size_t i;
++
++    for (i = 0; i < mgt_n_anchors; i++)
++        OPENSSL_free(mgt_anchors[i].der);
++    OPENSSL_free(mgt_anchors);
++    mgt_anchors = NULL;
++    mgt_n_anchors = 0;
++    ossl_mgt_deny_free(&mgt_deny);
++}
++
++DEFINE_RUN_ONCE_STATIC(mgt_load)
++{
++    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32];
++    char *buf = NULL;
++    size_t len = 0;
++    const char *why = NULL;
++
++    mgt_root(root, sizeof(root));
++    switch (ossl_mgt_choose_dir(root, (unsigned long)getuid(), dir, sizeof(dir))) {
++    case OSSL_MGT_ABSENT:
++#if defined(__APPLE__) && !defined(OPENSSL_NO_STDIO)
++        fprintf(stderr, "openssl35: ca-certs is not installed (no %s/var/trust); using OpenSSL's default trust\n", root);
++#endif
++        mgt_state = OSSL_MGT_ABSENT;
++        return 1;
++    case OSSL_MGT_PRESENT:
++        break;
++    default:
++        mgt_say(dir, "cannot be read");
++        return 1;
++    }
++
++    BIO_snprintf(path, sizeof(path), "%s/format", dir);
++    if (!mgt_slurp(path, &buf, &len))
++        why = "cannot be read";
++    else if (!ossl_mgt_format_ok(buf, len))
++        why = "is not mavergreen-trust 1";
++    OPENSSL_free(buf);
++    buf = NULL;
++    if (why == NULL) {
++        BIO_snprintf(path, sizeof(path), "%s/deny", dir);
++        if (!mgt_slurp(path, &buf, &len))
++            why = "cannot be read";
++        else
++            switch (ossl_mgt_deny_parse(buf, len, &mgt_deny)) {
++            case 1:
++                break;
++            case 0:
++                why = "is malformed";
++                break;
++            default:
++                why = "cannot be loaded (out of memory)";
++            }
++        OPENSSL_free(buf);
++    }
++    if (why == NULL) {
++        BIO_snprintf(path, sizeof(path), "%s/keychain-anchors.pem", dir);
++        if (!mgt_load_anchors(path))
++            why = "cannot be read as certificates";
++    }
++    if (why == NULL) {
++        BIO_snprintf(path, sizeof(path), "%s/bundle-anchors.pem", dir);
++        if (!mgt_load_anchors(path))
++            why = "cannot be read as certificates";
++    }
++    if (why != NULL) {
++        mgt_clear();
++        mgt_say(path, why);
++        return 1;
++    }
++    mgt_state = OSSL_MGT_PRESENT;
++    return 1;
++}
++
++int ossl_x509_mavergreen_trust_state(void)
++{
++    if (!RUN_ONCE(&mgt_once, mgt_load))
++        return OSSL_MGT_BROKEN;
++    return mgt_state;
++}
++
++/*
++ * For a caller loading the default locations: 1 and the anchors added to store, 0 when ca-certs
++ * is not installed (the caller loads upstream's defaults), -1 when the store is broken (the
++ * caller loads nothing). An anchor that is not self-signed is given explicit trust
++ * (anyExtendedKeyUsage, as `openssl x509 -addtrust` would), for check_trust to accept it where it
++ * sits without X509_V_FLAG_PARTIAL_CHAIN.
++ */
++/*
++ * Gives the copy of x the store holds explicit anyExtendedKeyUsage trust: when the caller loaded the
++ * same certificate before (an explicit file), X509_STORE_add_cert keeps that copy, not ours.
++ */
++static int mgt_trust_stored(X509_STORE *store, X509 *x)
++{
++    ASN1_OBJECT *any = OBJ_nid2obj(NID_anyExtendedKeyUsage);
++    int i, ok = 1;
++
++    if (!X509_STORE_lock(store))
++        return 0;
++    for (i = 0; i < sk_X509_OBJECT_num(store->objs); i++) {
++        X509_OBJECT *o = sk_X509_OBJECT_value(store->objs, i);
++        X509 *s = X509_OBJECT_get0_X509(o);
++
++        if (s != NULL && s != x && X509_cmp(s, x) == 0 && !X509_add1_trust_object(s, any))
++            ok = 0;
++    }
++    X509_STORE_unlock(store);
++    return ok;
++}
++
++int ossl_x509_mavergreen_trust_add_anchors(X509_STORE *store, OSSL_LIB_CTX *libctx, const char *propq)
++{
++    size_t i;
++    int state = ossl_x509_mavergreen_trust_state(), ret = 1;
++    STACK_OF(X509) *xs;
++
++    if (state != OSSL_MGT_PRESENT)
++        return state;
++    if (store == NULL || (xs = sk_X509_new_reserve(NULL, (int)mgt_n_anchors)) == NULL)
++        return -1;
++    /* Every anchor is decoded before any is added, so a failure adds none. */
++    for (i = 0; i < mgt_n_anchors; i++) {
++        const unsigned char *p = mgt_anchors[i].der;
++        X509 *x = X509_new_ex(libctx, propq);
++
++        if (x == NULL || d2i_X509(&x, &p, mgt_anchors[i].len) == NULL
++            || (X509_self_signed(x, 0) != 1
++                && !X509_add1_trust_object(x, OBJ_nid2obj(NID_anyExtendedKeyUsage)))) {
++            X509_free(x);
++            ret = -1;
++            goto done;
++        }
++        (void)sk_X509_push(xs, x); /* reserved above */
++    }
++    for (i = 0; i < mgt_n_anchors; i++) {
++        X509 *x = sk_X509_value(xs, (int)i);
++
++        if (!X509_STORE_add_cert(store, x)
++            || (X509_self_signed(x, 0) != 1 && !mgt_trust_stored(store, x))) {
++            ret = -1;
++            goto done;
++        }
++    }
++ done:
++    sk_X509_pop_free(xs, X509_free);
++    return ret;
++}
++
++/* 1 if ca-certs denies x, 0 if not (or ca-certs is not installed), -1 if that cannot be known. */
++int ossl_x509_mavergreen_trust_denied(X509 *x)
++{
++    unsigned char s256[EVP_MAX_MD_SIZE], s1[EVP_MAX_MD_SIZE];
++    unsigned int n256 = 0, n1 = 0;
++    int state = ossl_x509_mavergreen_trust_state();
++
++    if (state != OSSL_MGT_PRESENT)
++        return state == OSSL_MGT_ABSENT ? 0 : -1;
++    if (mgt_deny.n_sha256 == 0 && mgt_deny.n_sha1 == 0)
++        return 0;
++    if (!X509_digest(x, EVP_sha256(), s256, &n256) || n256 != OSSL_MGT_SHA256_LEN
++        || !X509_digest(x, EVP_sha1(), s1, &n1) || n1 != OSSL_MGT_SHA1_LEN)
++        return -1;
++    return ossl_mgt_deny_has(&mgt_deny, s256, s1);
++}
+--- a/crypto/x509/x509_vfy.c
++++ b/crypto/x509/x509_vfy.c
+@@ -59,6 +59,7 @@
+ static int check_name_constraints(X509_STORE_CTX *ctx);
+ static int check_id(X509_STORE_CTX *ctx);
+ static int check_trust(X509_STORE_CTX *ctx, int num_untrusted);
++static int check_mavergreen_deny(X509_STORE_CTX *ctx);
+ static int check_revocation(X509_STORE_CTX *ctx);
+ static int check_cert(X509_STORE_CTX *ctx);
+ static int check_policy(X509_STORE_CTX *ctx);
+@@ -179,6 +180,40 @@
+     if ((cond) && verify_cb_cert(ctx, cert, depth, err) == 0) \
+     return 0
+ 
++/*
++ * openssl-35: a certificate ca-certs' compiled trust denies (by SHA-256 or SHA-1) vetoes any chain
++ * it is in, wherever it came from and whatever store the caller built, reported at its depth as
++ * X509_V_ERR_CERT_REJECTED. A broken store fails every verification, as X509_V_ERR_UNSPECIFIED.
++ * Without ca-certs nothing is denied.
++ */
++static int check_mavergreen_deny(X509_STORE_CTX *ctx)
++{
++    int i, num;
++
++    if (ossl_x509_mavergreen_trust_state() < 0)
++        goto broken;
++    num = sk_X509_num(ctx->chain);
++    for (i = 0; i < num; i++) {
++        X509 *x = sk_X509_value(ctx->chain, i);
++
++        switch (ossl_x509_mavergreen_trust_denied(x)) {
++        case 0:
++            break;
++        case 1:
++            if (!verify_cb_cert(ctx, x, i, X509_V_ERR_CERT_REJECTED))
++                return 0;
++            break;
++        default:
++            goto broken;
++        }
++    }
++    return 1;
++ broken:
++    ERR_raise(ERR_LIB_X509, ERR_R_X509_LIB);
++    ctx->error = X509_V_ERR_UNSPECIFIED;
++    return -1;
++}
++
+ /*-
+  * Inform the verify callback of an error, CRL-specific variant.  Here, the
+  * error depth and certificate are already set, we just specify the error
+@@ -242,7 +277,16 @@
+     int err;
+     int ok;
+ 
+-    if ((ok = build_chain(ctx)) <= 0
++    if ((ok = build_chain(ctx)) <= 0) {
++        /*
++         * openssl-35: in a chain that did not build, a denied certificate (or a broken store) is
++         * still the reason given.
++         */
++        int veto = check_mavergreen_deny(ctx);
++
++        return veto <= 0 ? veto : ok;
++    }
++    if ((ok = check_mavergreen_deny(ctx)) <= 0
+         || (ok = check_extensions(ctx)) <= 0
+         || (ok = check_auth_level(ctx)) <= 0
+         || (ok = check_id(ctx)) <= 0
+@@ -3427,6 +3471,14 @@
+         return -1;
+ 
+     if (matched > 0) {
++        int ok;
++
++        /*
++         * openssl-35: a DANE-EE match skips verify_chain, so the deny veto runs here too, on the
++         * leaf (the chain holds only it). Callback invoked as needed.
++         */
++        if ((ok = check_mavergreen_deny(ctx)) <= 0)
++            return ok;
+         /* Callback invoked as needed */
+         if (!check_leaf_suiteb(ctx, cert))
+             return 0;
+--- a/include/crypto/x509.h
++++ b/include/crypto/x509.h
+@@ -400,4 +400,10 @@
+ int ossl_serial_number_print(BIO *out, const ASN1_INTEGER *bs, int indent);
+ int ossl_bio_print_hex(BIO *out, unsigned char *buf, int len);
+ 
++/* ca-certs' compiled trust (openssl-35's patches/): crypto/x509/x509_mavergreen_trust.c */
++int ossl_x509_mavergreen_trust_state(void);
++int ossl_x509_mavergreen_trust_add_anchors(X509_STORE *store, OSSL_LIB_CTX *libctx,
++    const char *propq);
++int ossl_x509_mavergreen_trust_denied(X509 *x);
++
+ #endif /* OSSL_CRYPTO_X509_H */

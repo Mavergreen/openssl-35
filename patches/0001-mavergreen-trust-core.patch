@@ -1,0 +1,200 @@
+--- a/crypto/x509/mavergreen_trust_core.h
++++ b/crypto/x509/mavergreen_trust_core.h
+@@ -0,0 +1,52 @@
++/*
++ * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
++ * Apache License 2.0.
++ *
++ * The platform-independent core of openssl35's reader of the trust ca-certs compiles
++ * (ca-certs' share/ca-certs/trust-cases/CONSUMER.md, format `mavergreen-trust 1`): the format
++ * line, the deny file, and which build directory a process reads. It uses libc only, so
++ * tests/trust-core-test.sh builds and runs it on any host. libcrypto's side is
++ * x509_mavergreen_trust.c.
++ */
++#ifndef OSSL_CRYPTO_X509_MAVERGREEN_TRUST_CORE_H
++#define OSSL_CRYPTO_X509_MAVERGREEN_TRUST_CORE_H
++
++#include <stddef.h>
++
++#define OSSL_MGT_SHA256_LEN 32
++#define OSSL_MGT_SHA1_LEN 20
++
++typedef struct {
++    unsigned char (*sha256)[OSSL_MGT_SHA256_LEN];
++    size_t n_sha256;
++    unsigned char (*sha1)[OSSL_MGT_SHA1_LEN];
++    size_t n_sha1;
++} OSSL_MGT_DENY;
++
++enum { OSSL_MGT_PRESENT = 1, OSSL_MGT_ABSENT = 0, OSSL_MGT_BROKEN = -1 };
++
++/* 1 if buf's first line is exactly "mavergreen-trust 1" (then LF or the end), else 0. */
++int ossl_mgt_format_ok(const char *buf, size_t len);
++
++/*
++ * Parses a deny file: each line blank, a # comment, "sha256 <64 lowercase hex>" or
++ * "sha1 <40 lowercase hex>". 1 and *out filled, 0 when it is malformed, or -1 when memory runs
++ * out; *out is empty unless 1. Free *out with ossl_mgt_deny_free either way.
++ */
++int ossl_mgt_deny_parse(const char *buf, size_t len, OSSL_MGT_DENY *out);
++
++/* 1 if sha256 (when not NULL) or sha1 (when not NULL) is in d, else 0. */
++int ossl_mgt_deny_has(const OSSL_MGT_DENY *d, const unsigned char *sha256,
++    const unsigned char *sha1);
++
++void ossl_mgt_deny_free(OSSL_MGT_DENY *d);
++
++/*
++ * Chooses the build a process with this uid reads under root (ca-certs' prefix):
++ * root/var/trust/uid/<uid>/current if it exists, else root/var/trust/system/current.
++ * OSSL_MGT_PRESENT: out holds that build's resolved directory. OSSL_MGT_ABSENT: root/var/trust
++ * does not exist. OSSL_MGT_BROKEN: out names the path that could not be read or resolved.
++ */
++int ossl_mgt_choose_dir(const char *root, unsigned long uid, char *out, size_t outlen);
++
++#endif
+--- a/crypto/x509/mavergreen_trust_core.c
++++ b/crypto/x509/mavergreen_trust_core.c
+@@ -0,0 +1,142 @@
++/*
++ * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
++ * Apache License 2.0. See mavergreen_trust_core.h.
++ */
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include "mavergreen_trust_core.h"
++
++#define MGT_FORMAT "mavergreen-trust 1"
++
++int ossl_mgt_format_ok(const char *buf, size_t len)
++{
++    size_t n = sizeof(MGT_FORMAT) - 1;
++
++    if (len < n || memcmp(buf, MGT_FORMAT, n) != 0)
++        return 0;
++    return len == n || buf[n] == '\n';
++}
++
++static int hexval(char c)
++{
++    if (c >= '0' && c <= '9')
++        return c - '0';
++    if (c >= 'a' && c <= 'f')
++        return c - 'a' + 10;
++    return -1;
++}
++
++/* Reads exactly n bytes from 2n lowercase hex digits at p. 1 or 0. */
++static int unhex(const char *p, size_t digits, unsigned char *out)
++{
++    size_t i;
++
++    for (i = 0; i < digits; i += 2) {
++        int hi = hexval(p[i]), lo = hexval(p[i + 1]);
++
++        if (hi < 0 || lo < 0)
++            return 0;
++        out[i / 2] = (unsigned char)(hi << 4 | lo);
++    }
++    return 1;
++}
++
++void ossl_mgt_deny_free(OSSL_MGT_DENY *d)
++{
++    free(d->sha256);
++    free(d->sha1);
++    memset(d, 0, sizeof(*d));
++}
++
++int ossl_mgt_deny_parse(const char *buf, size_t len, OSSL_MGT_DENY *out)
++{
++    size_t pos = 0, lines = 0, i;
++
++    memset(out, 0, sizeof(*out));
++    for (i = 0; i < len; i++)
++        if (buf[i] == '\n')
++            lines++;
++    lines++;
++    if ((out->sha256 = malloc(lines * OSSL_MGT_SHA256_LEN)) == NULL
++        || (out->sha1 = malloc(lines * OSSL_MGT_SHA1_LEN)) == NULL) {
++        ossl_mgt_deny_free(out);
++        return -1;
++    }
++    while (pos < len) {
++        const char *line = buf + pos;
++        const char *nl = memchr(line, '\n', len - pos);
++        size_t n = nl != NULL ? (size_t)(nl - line) : len - pos;
++
++        pos += n + (nl != NULL);
++        if (n == 0 || line[0] == '#')
++            continue;
++        if (n == 7 + 2 * OSSL_MGT_SHA256_LEN && memcmp(line, "sha256 ", 7) == 0) {
++            if (!unhex(line + 7, 2 * OSSL_MGT_SHA256_LEN, out->sha256[out->n_sha256]))
++                goto bad;
++            out->n_sha256++;
++        } else if (n == 5 + 2 * OSSL_MGT_SHA1_LEN && memcmp(line, "sha1 ", 5) == 0) {
++            if (!unhex(line + 5, 2 * OSSL_MGT_SHA1_LEN, out->sha1[out->n_sha1]))
++                goto bad;
++            out->n_sha1++;
++        } else {
++            goto bad;
++        }
++    }
++    return 1;
++ bad:
++    ossl_mgt_deny_free(out);
++    return 0;
++}
++
++int ossl_mgt_deny_has(const OSSL_MGT_DENY *d, const unsigned char *sha256,
++    const unsigned char *sha1)
++{
++    size_t i;
++
++    if (sha256 != NULL)
++        for (i = 0; i < d->n_sha256; i++)
++            if (memcmp(d->sha256[i], sha256, OSSL_MGT_SHA256_LEN) == 0)
++                return 1;
++    if (sha1 != NULL)
++        for (i = 0; i < d->n_sha1; i++)
++            if (memcmp(d->sha1[i], sha1, OSSL_MGT_SHA1_LEN) == 0)
++                return 1;
++    return 0;
++}
++
++static int fits(int r, size_t outlen) { return r > 0 && (size_t)r < outlen; }
++
++int ossl_mgt_choose_dir(const char *root, unsigned long uid, char *out, size_t outlen)
++{
++    char path[PATH_MAX], resolved[PATH_MAX];
++    struct stat st;
++
++    if (!fits(snprintf(path, sizeof(path), "%s/var/trust", root), sizeof(path)))
++        goto broken;
++    if (lstat(path, &st) != 0) {
++        if (errno == ENOENT || errno == ENOTDIR)
++            return OSSL_MGT_ABSENT;
++        goto broken;
++    }
++    if (!fits(snprintf(path, sizeof(path), "%s/var/trust/uid/%lu/current", root, uid), sizeof(path)))
++        goto broken;
++    if (lstat(path, &st) != 0) {
++        if (errno != ENOENT && errno != ENOTDIR)
++            goto broken;
++        if (!fits(snprintf(path, sizeof(path), "%s/var/trust/system/current", root), sizeof(path)))
++            goto broken;
++    }
++    if (realpath(path, resolved) == NULL || stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode))
++        goto broken;
++    if (!fits(snprintf(out, outlen, "%s", resolved), outlen))
++        goto broken;
++    return OSSL_MGT_PRESENT;
++ broken:
++    if (outlen > 0)
++        snprintf(out, outlen, "%s", path);
++    return OSSL_MGT_BROKEN;
++}

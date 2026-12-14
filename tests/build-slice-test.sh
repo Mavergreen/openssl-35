@@ -5,8 +5,8 @@
 #          shipyard whose cc-env.sh, plus a perl and a make, only log their arguments and
 #          environment. Checks the Configure line and target per arch, the cc-env environment and
 #          SOURCE_DATE_EPOCH reaching Configure, patches/ applied before Configure and a patch that
-#          does not apply failing the build, the frameworks libcrypto links (LDLIBS) and
-#          -dead_strip_dylibs, the reduced PATH, the install targets, that static
+#          does not apply failing the build, that nothing adds a framework or other library to
+#          the link (LDLIBS empty, LDFLAGS cc-env's own), the reduced PATH, the install targets, that static
 #          archives are removed, that an unknown arch is a usage error, that make and perl are
 #          resolved as build-slice.sh documents (MAKE and PERL unset: the family make only on Darwin,
 #          else the PATH's; perl only from /usr/bin or /bin), that no build script
@@ -159,8 +159,8 @@ test_configure_line() {
   has configure "CC=$T/clang22/bin/clang"
   has configure "AR=$T/clang22/bin/llvm-ar"
   has configure "RANLIB=$T/clang22/bin/llvm-ranlib"
-  has configure "LDFLAGS=--target=x86_64-stub -isysroot $T/sdk -Wl,-dead_strip_dylibs"
-  has configure "LDLIBS=-framework Security -framework CoreFoundation"
+  has configure "LDFLAGS=--target=x86_64-stub -isysroot $T/sdk"
+  has configure "LDLIBS="
   has configure "patched=yes"
   has configure "CFLAGS=--target=x86_64-stub -isysroot $T/sdk -I$MBR/inc -O3"
   has configure "SOURCE_DATE_EPOCH=1700000000"

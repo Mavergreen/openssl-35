@@ -1,0 +1,206 @@
+#!/bin/sh
+# platform: macOS-only -- it runs the tree's Mach-O, relocated so that libcrypto reads a ca-certs
+#   beside it (patches/0002-mavergreen-trust-libcrypto.patch)
+#   usage: sh tests/trust-consumer-test.sh [PREFIX [TRUST_CASES]]
+#          openssl35 against ca-certs' consumer table (CONSUMER.md, format `mavergreen-trust 1`).
+#          PREFIX is the openssl35 tree (the installed /usr/local/mavergreen/openssl35 in CI; empty
+#          or absent: the tree build/build.sh merged under $MAVERICKS_BUILD_ROOT, and a skip (77)
+#          when there is none). TRUST_CASES is the table (default: the installed
+#          /usr/local/mavergreen/ca-certs/share/ca-certs/trust-cases; a skip (77) when it is absent).
+#          In a disposable copy of the tree's bin, lib and etc at $W/openssl35, with every DYLD_*,
+#          OPENSSL_* and SSL_CERT_* variable unset, libcrypto reads the trust at $W/ca-certs (the
+#          relocated tree's sibling), and tests/fixtures/trust-consumer-driver.c (built with clang22
+#          against the copy) verifies each case's chain.pem for trust-case.test with
+#          $W/ca-certs/var/trust/system/current naming a copy of the case's outputs/ ($STORE, mode
+#          000 for unreadable=outputs, which is not run as root). Every case gives its verdict and
+#          its expect-stderr, and at least 17 run. Then its own cases:
+#            - SSL_CERT_FILE, or SSL_CERT_DIR, naming 001's anchors adds nothing to 031's store;
+#            - an anchor file that is a directory is a broken store; a non-self-signed anchor the
+#              caller already loaded with -CAfile still anchors once the defaults load;
+#            - -CAfile counts: 001's anchors with 031's store accept, 041's anchors with 041's store
+#              are denied, and with 050's broken store nothing is trusted, with one line naming it;
+#            - a DANE-EE 3 1 1 match on 041's leaf is denied, and on 001's leaf accepted;
+#            - uid/<uid>/current wins over system/current, and system/current serves without it;
+#            - a sibling ca-certs is not read when it, its var/trust or the directory holding the
+#              copy is group-writable, or when it is a symlink (0004's rule for the tree itself);
+#            - an empty $W/ca-certs (no var/trust) gives OpenSSL's default trust, SSL_CERT_FILE
+#              included, and one stderr line saying ca-certs is not installed;
+#            - one process keeps the build it first read: relinking current between two
+#              verifications does not change the second verdict.
+set -eu
+R="$(cd "$(dirname "$0")/.." && pwd)"
+fail() { echo "FAIL: $1"; exit 1; }
+skip() { echo "trust-consumer-test: skipped: $1"; exit 77; }
+[ "$(uname -s)" = Darwin ] || skip "$(uname -s) executes no Mach-O"
+if [ -n "${1:-}" ]; then
+  [ -d "$1" ] || fail "no openssl35 tree at $1"
+  P="$1"
+else
+  [ -n "${MAVERICKS_BUILD_ROOT:-}" ] || skip "no PREFIX, and MAVERICKS_BUILD_ROOT is unset"
+  P="$MAVERICKS_BUILD_ROOT/openssl35/universal/usr/local/mavergreen/openssl35"
+  [ -d "$P" ] || skip "no PREFIX, and no merged tree at $P (run build/build.sh)"
+fi
+P="$(cd "$P" && pwd -P)"
+TC="${2:-/usr/local/mavergreen/ca-certs/share/ca-certs/trust-cases}"
+[ -d "$TC/consumer" ] || skip "no consumer table at $TC"
+TC="$(cd "$TC" && pwd -P)"
+
+. "$R/build/msc.sh"
+. "$SHIPYARD/lib/host-arch.sh"
+HA="$(mavergreen_host_arch)" || fail "cannot tell this host's arch"
+ENVSH="$(sh "$SHIPYARD/cc-env.sh" --sh --arch "$HA" "$R/components/clang22")" || fail "cc-env.sh gave no $HA environment"
+eval "$ENVSH"
+TREE_ARCHES="$("$LIPO" -archs "$P/bin/openssl")" || fail "$LIPO cannot read $P/bin/openssl"
+case " $(echo $TREE_ARCHES) " in *" $HA "*) ;; *) skip "this $HA host executes none of the tree's arches ($TREE_ARCHES)" ;; esac
+
+for v in $(env | sed -n -e 's/^\(DYLD_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(OPENSSL_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+unset SSL_CERT_FILE SSL_CERT_DIR || :
+
+W="$(mktemp -d "${TMPDIR:-/tmp}/trust-consumer-test.XXXXXX")"
+cleanup() { chmod -R u+rwx "$W" 2> /dev/null || :; rm -rf "$W"; }
+trap cleanup EXIT
+W="$(cd "$W" && pwd -P)"
+C="$W/openssl35"
+mkdir -p "$C" "$W/ca-certs/var/trust/system" "$W/stores" || fail "cannot create $W"
+# spec: patches/0002-mavergreen-trust-libcrypto.patch -- a sibling ca-certs is read only when no one
+#       else can write it (0004's rule), whatever umask this runs under.
+chmod -R go-w "$W/ca-certs" || fail "cannot chmod $W/ca-certs"
+for d in bin lib etc; do cp -R "$P/$d" "$C/$d" || fail "cannot copy $P/$d"; done
+# spec: patches/0004-darwin-relocatable-dirs.patch -- the copy finds itself only when no one else can write it.
+chmod -R go-w "$C" || fail "cannot chmod $C"
+got="$("$C/bin/openssl" version -d)" || fail "the copy's openssl does not run"
+[ "$got" = "OPENSSLDIR: \"$C/etc/ssl\"" ] || fail "the copy did not relocate: $got"
+
+D="$W/driver"
+"$CC" $CFLAGS -I"$P/include" "$R/tests/fixtures/trust-consumer-driver.c" $LDFLAGS -L"$C/lib" -lssl -lcrypto -Wl,-rpath,"$C/lib" -o "$D" > "$W/log" 2>&1 \
+  || fail "trust-consumer-driver.c does not build against the tree: $(cat "$W/log")"
+
+n=0
+store() { # OUTPUTS [uid]: a fresh copy of OUTPUTS as the build current names (the system's, or this uid's); sets STORE
+  n=$((n + 1))
+  cp -R "$1" "$W/stores/$n" || fail "cannot copy $1"
+  STORE="$W/stores/$n"
+  if [ "${2:-}" = uid ]; then
+    mkdir -p "$W/ca-certs/var/trust/uid/$(id -u)"
+    ln -sfn "$STORE" "$W/ca-certs/var/trust/uid/$(id -u)/current"
+  else
+    ln -sfn "$STORE" "$W/ca-certs/var/trust/system/current"
+  fi
+}
+run() { # ARGS...: the driver's verdict in $GOT, its stderr in $W/err
+  GOT="$("$D" "$@" 2> "$W/err")" || fail "the driver failed ($*): $(cat "$W/err")"
+}
+want() { # LABEL VERDICT STDERR(empty|contains:TEXT)
+  [ "$GOT" = "$2" ] || fail "$1: '$GOT', not '$2' (stderr: $(cat "$W/err"))"
+  case "$3" in
+    empty) [ ! -s "$W/err" ] || fail "$1: expected no stderr, got: $(cat "$W/err")" ;;
+    contains:*)
+      [ "$(wc -l < "$W/err" | tr -d ' ')" = 1 ] || fail "$1: expected one stderr line, got: $(cat "$W/err")"
+      grep -qF "${3#contains:}" "$W/err" || fail "$1: stderr does not contain '${3#contains:}': $(cat "$W/err")" ;;
+    *) fail "$1: unknown expect-stderr '$3'" ;;
+  esac
+  echo "ok: $1"
+}
+key() { sed -n "s/^$2=//p" "$1/case" | head -n 1; }
+
+ran=0
+for d in "$TC"/consumer/*/; do
+  d="${d%/}"; name="$(basename "$d")"
+  exp="$(key "$d" expect)"; [ "$exp" = accept ] || exp="$(key "$d" reason)"
+  es="$(key "$d" expect-stderr)"
+  store "$d/outputs"
+  if [ "$(key "$d" unreadable)" = outputs ]; then
+    [ "$(id -u)" != 0 ] || { echo "not run (root): $name"; continue; }
+    chmod 000 "$STORE"
+  fi
+  run "$d/chain.pem"
+  chmod 755 "$STORE"
+  want "$name" "$exp" "$(echo "$es" | sed "s|\\\$STORE|$STORE|")"
+  ran=$((ran + 1))
+done
+[ "$ran" -ge 17 ] || fail "only $ran consumer cases ran"
+
+K="$TC/consumer"
+store "$K/031-empty-keychain-anchors/outputs"
+SSL_CERT_FILE="$K/001-bundle-root-accepts/outputs/bundle-anchors.pem" run "$K/001-bundle-root-accepts/chain.pem"
+want "SSL_CERT_FILE adds nothing to the store" untrusted empty
+mkdir "$W/certdir"; cp "$K/001-bundle-root-accepts/outputs/bundle-anchors.pem" "$W/certdir/a.pem"
+"$C/bin/openssl" rehash "$W/certdir" > /dev/null 2>&1 || fail "openssl rehash failed on $W/certdir"
+SSL_CERT_DIR="$W/certdir" run "$K/001-bundle-root-accepts/chain.pem"
+want "SSL_CERT_DIR adds nothing to the store" untrusted empty
+
+run -CAfile "$K/001-bundle-root-accepts/outputs/bundle-anchors.pem" "$K/001-bundle-root-accepts/chain.pem"
+want "-CAfile counts" accept empty
+store "$K/041-denied-leaf/outputs"
+cat "$K/041-denied-leaf/outputs/keychain-anchors.pem" "$K/041-denied-leaf/outputs/bundle-anchors.pem" > "$W/041-anchors.pem"
+run -CAfile "$W/041-anchors.pem" "$K/041-denied-leaf/chain.pem"
+want "-CAfile still gets the veto" denied empty
+store "$K/050-unknown-format/outputs"
+run -CAfile "$K/001-bundle-root-accepts/outputs/bundle-anchors.pem" "$K/001-bundle-root-accepts/chain.pem"
+want "-CAfile trusts nothing with a broken store" store-broken "contains:$STORE/format"
+
+# spec: CONSUMER.md rule 3 -- an anchor file that cannot be read is a broken store, a read error
+#       included (here: a directory where the file should be).
+store "$K/001-bundle-root-accepts/outputs"
+rm "$STORE/bundle-anchors.pem"; mkdir "$STORE/bundle-anchors.pem"
+run "$K/001-bundle-root-accepts/chain.pem"
+want "an anchor file that is a directory is a broken store" store-broken "contains:$STORE/bundle-anchors.pem"
+
+# spec: CONSUMER.md rule 4 -- a non-self-signed anchor is trusted where it sits, even when the caller
+#       loaded the same certificate, without that trust, before the defaults.
+store "$K/003-trustasroot-intermediate-accepts/outputs"
+run -CAfile "$K/003-trustasroot-intermediate-accepts/outputs/keychain-anchors.pem" -defaults "$K/003-trustasroot-intermediate-accepts/chain.pem"
+want "a non-self-signed anchor already loaded explicitly still anchors" accept empty
+
+store "$K/041-denied-leaf/outputs"
+run -dane-ee "$K/041-denied-leaf/chain.pem"
+want "a DANE-EE match on a denied leaf is refused" denied empty
+store "$K/001-bundle-root-accepts/outputs"
+run -dane-ee "$K/001-bundle-root-accepts/chain.pem"
+want "a DANE-EE match on a leaf not denied is accepted" accept empty
+
+store "$K/001-bundle-root-accepts/outputs"
+store "$K/031-empty-keychain-anchors/outputs" uid
+run "$K/001-bundle-root-accepts/chain.pem"
+want "the uid's build wins over the system's" untrusted empty
+rm -rf "$W/ca-certs/var/trust/uid"
+run "$K/001-bundle-root-accepts/chain.pem"
+want "the system's build serves a uid with none" accept empty
+
+# spec: patches/0002-mavergreen-trust-libcrypto.patch -- the sibling is read only when no one else
+#       can write it or what holds it (0004's rule for the tree): otherwise ca-certs is the host's.
+store "$K/050-unknown-format/outputs"
+for unsafe in "$W" "$W/ca-certs" "$W/ca-certs/var/trust"; do
+  chmod g+w "$unsafe"
+  run "$K/001-bundle-root-accepts/chain.pem"
+  chmod g-w "$unsafe"
+  if grep -qF "$W/" "$W/err"; then fail "a sibling ca-certs under a group-writable $unsafe was read: $(cat "$W/err")"; fi
+  where="${unsafe#$W/}"; [ "$unsafe" != "$W" ] || where="directory holding the copy"
+  echo "ok: a group-writable $where keeps the sibling ca-certs from being read"
+done
+rm -rf "$W/ca-certs/var/trust/system/current"; mkdir -p "$W/elsewhere"; mv "$W/ca-certs" "$W/elsewhere/ca-certs"
+ln -s "$W/elsewhere/ca-certs" "$W/ca-certs"
+store "$K/050-unknown-format/outputs"
+run "$K/001-bundle-root-accepts/chain.pem"
+if grep -qF "$W/" "$W/err"; then fail "a sibling ca-certs that is a symlink was read: $(cat "$W/err")"; fi
+echo "ok: a sibling ca-certs that is a symlink is not read"
+rm "$W/ca-certs"; mv "$W/elsewhere/ca-certs" "$W/ca-certs"
+
+store "$K/001-bundle-root-accepts/outputs"
+mkfifo "$W/go"
+"$D" -twice "$K/001-bundle-root-accepts/chain.pem" < "$W/go" > "$W/twice" 2> "$W/err" &
+pid=$!
+exec 3> "$W/go"
+i=0; until [ -s "$W/twice" ] || [ "$i" -ge 100 ]; do sleep 0.1; i=$((i + 1)); done
+[ -s "$W/twice" ] || { exec 3>&-; kill "$pid" 2> /dev/null || :; fail "the driver gave no first verdict"; }
+store "$K/041-denied-leaf/outputs"
+echo go >&3; exec 3>&-
+wait "$pid" || fail "the driver failed (-twice): $(cat "$W/err")"
+GOT="$(cat "$W/twice" | xargs)"
+want "one process keeps the build it first read" "accept accept" empty
+
+rm -rf "$W/ca-certs/var"
+SSL_CERT_FILE="$K/001-bundle-root-accepts/outputs/bundle-anchors.pem" run "$K/001-bundle-root-accepts/chain.pem"
+want "with no var/trust, OpenSSL's default trust" accept "contains:ca-certs is not installed"
+
+echo "trust-consumer-test: ok ($ran table cases)"
