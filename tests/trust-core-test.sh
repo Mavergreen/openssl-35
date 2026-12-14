@@ -7,8 +7,9 @@
 #          on a Darwin host whose cc does not work, clang22 through cc-env.sh) together with
 #          tests/fixtures/trust-core-driver.c. The core holds no Apple or OpenSSL call, so this runs
 #          anywhere. The cases, from ca-certs' CONSUMER.md: the format line is exactly
-#          `mavergreen-trust 1`; a deny line is blank, a # comment, `sha256 <64 lowercase hex>` or
-#          `sha1 <40 lowercase hex>`, and anything else makes the whole file malformed; the build
+#          `mavergreen-trust 1` or `2`; a deny line is blank, a # comment, `sha256 <64 lowercase hex>`,
+#          `sha1 <40 lowercase hex>` or, in format 2 only, `tbs-sha256 <64 lowercase hex>`, and anything
+#          else makes the whole file malformed; the build
 #          read is uid/<uid>/current over system/current, resolved; no var/trust is absent, and a
 #          var/trust that cannot be read, or that has no build, is broken.
 set -eu
@@ -50,7 +51,7 @@ $CCCMD -std=c99 -D_XOPEN_SOURCE=700 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -I"
 mkdir "$T/scratch"
 "$T/driver" "$T/scratch" > "$T/out" 2>&1 || { cat "$T/out"; fail "the core's unit tests failed"; }
 cat "$T/out"
-for c in 'format line' 'deny: empty and comments' 'deny: entries found' 'deny: malformed' \
+for c in 'format line' 'deny: empty and comments' 'deny: entries found' 'deny: tbs-sha256 in format 2' 'deny: malformed' \
   'dir: uid over system' 'dir: system when the uid has none' 'dir: no var/trust is absent' \
   'dir: no system build is broken'; do
   grep -qxF "ok: $c" "$T/out" || fail "the driver did not report '$c'"

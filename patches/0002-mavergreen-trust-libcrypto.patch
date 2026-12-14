@@ -58,13 +58,13 @@
                  ok = (X509_load_cert_crl_file_ex(ctx, file, X509_FILETYPE_PEM,
 --- a/crypto/x509/x509_mavergreen_trust.c
 +++ b/crypto/x509/x509_mavergreen_trust.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,361 @@
 +/*
 + * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
 + * Apache License 2.0.
 + *
 + * libcrypto reads the trust ca-certs compiles (ca-certs' share/ca-certs/trust-cases/CONSUMER.md,
-+ * format `mavergreen-trust 1`). With it installed, default trust is its anchors
++ * formats `mavergreen-trust 1` and `2`). With it installed, default trust is its anchors
 + * (keychain-anchors.pem and bundle-anchors.pem) and nothing else, and a certificate in its deny
 + * list vetoes every chain it is in, through any store. A store that cannot be read, or is not
 + * well-formed, trusts nothing and fails every verification, with one line on stderr naming the
@@ -261,6 +261,7 @@
 +    char *buf = NULL;
 +    size_t len = 0;
 +    const char *why = NULL;
++    int format = 0;
 +
 +    mgt_root(root, sizeof(root));
 +    switch (ossl_mgt_choose_dir(root, (unsigned long)getuid(), dir, sizeof(dir))) {
@@ -280,8 +281,8 @@
 +    BIO_snprintf(path, sizeof(path), "%s/format", dir);
 +    if (!mgt_slurp(path, &buf, &len))
 +        why = "cannot be read";
-+    else if (!ossl_mgt_format_ok(buf, len))
-+        why = "is not mavergreen-trust 1";
++    else if ((format = ossl_mgt_format(buf, len)) == 0)
++        why = "is not mavergreen-trust 1 or 2";
 +    OPENSSL_free(buf);
 +    buf = NULL;
 +    if (why == NULL) {
@@ -289,7 +290,7 @@
 +        if (!mgt_slurp(path, &buf, &len))
 +            why = "cannot be read";
 +        else
-+            switch (ossl_mgt_deny_parse(buf, len, &mgt_deny)) {
++            switch (ossl_mgt_deny_parse(buf, len, format, &mgt_deny)) {
 +            case 1:
 +                break;
 +            case 0:
@@ -396,18 +397,28 @@
 +/* 1 if ca-certs denies x, 0 if not (or ca-certs is not installed), -1 if that cannot be known. */
 +int ossl_x509_mavergreen_trust_denied(X509 *x)
 +{
-+    unsigned char s256[EVP_MAX_MD_SIZE], s1[EVP_MAX_MD_SIZE];
-+    unsigned int n256 = 0, n1 = 0;
++    unsigned char s256[EVP_MAX_MD_SIZE], s1[EVP_MAX_MD_SIZE], tbs[EVP_MAX_MD_SIZE];
++    unsigned int n256 = 0, n1 = 0, ntbs = 0;
 +    int state = ossl_x509_mavergreen_trust_state();
 +
 +    if (state != OSSL_MGT_PRESENT)
 +        return state == OSSL_MGT_ABSENT ? 0 : -1;
-+    if (mgt_deny.n_sha256 == 0 && mgt_deny.n_sha1 == 0)
++    if (mgt_deny.n_sha256 == 0 && mgt_deny.n_sha1 == 0 && mgt_deny.n_tbs_sha256 == 0)
 +        return 0;
 +    if (!X509_digest(x, EVP_sha256(), s256, &n256) || n256 != OSSL_MGT_SHA256_LEN
 +        || !X509_digest(x, EVP_sha1(), s1, &n1) || n1 != OSSL_MGT_SHA1_LEN)
 +        return -1;
-+    return ossl_mgt_deny_has(&mgt_deny, s256, s1);
++    if (mgt_deny.n_tbs_sha256 == 0)
++        return ossl_mgt_deny_has(&mgt_deny, s256, s1, NULL);
++    /*
++     * tbs-sha256 is the SHA-256 of the tbsCertificate as the certificate's bytes hold it: the
++     * signed bytes, which no re-encoding of the certificate's outer layer or signature changes.
++     * The encoding cached when x was parsed is those bytes; i2d uses it while x is unmodified.
++     */
++    if (!ASN1_item_digest(ASN1_ITEM_rptr(X509_CINF), EVP_sha256(), &x->cert_info, tbs, &ntbs)
++        || ntbs != OSSL_MGT_SHA256_LEN)
++        return -1;
++    return ossl_mgt_deny_has(&mgt_deny, s256, s1, tbs);
 +}
 --- a/crypto/x509/x509_vfy.c
 +++ b/crypto/x509/x509_vfy.c

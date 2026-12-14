@@ -2,7 +2,7 @@
 # platform: macOS-only -- it runs the tree's Mach-O, relocated so that libcrypto reads a ca-certs
 #   beside it (patches/0002-mavergreen-trust-libcrypto.patch)
 #   usage: sh tests/trust-consumer-test.sh [PREFIX [TRUST_CASES]]
-#          openssl35 against ca-certs' consumer table (CONSUMER.md, format `mavergreen-trust 1`).
+#          openssl35 against ca-certs' consumer table (CONSUMER.md, formats `mavergreen-trust 1` and `2`).
 #          PREFIX is the openssl35 tree (the installed /usr/local/mavergreen/openssl35 in CI; empty
 #          or absent: the tree build/build.sh merged under $MAVERICKS_BUILD_ROOT, and a skip (77)
 #          when there is none). TRUST_CASES is the table (default: the installed
@@ -15,6 +15,8 @@
 #          000 for unreadable=outputs, which is not run as root). Every case gives its verdict and
 #          its expect-stderr, and at least 17 run. Then its own cases:
 #            - SSL_CERT_FILE, or SSL_CERT_DIR, naming 001's anchors adds nothing to 031's store;
+#            - a format-2 store reads as format 1 does, and its deny can name 001's leaf by tbs-sha256;
+#              that line in a format-1 store is malformed;
 #            - an anchor file that is a directory is a broken store; a non-self-signed anchor the
 #              caller already loaded with -CAfile still anchors once the defaults load;
 #            - -CAfile counts: 001's anchors with 031's store accept, 041's anchors with 041's store
@@ -145,6 +147,28 @@ store "$K/001-bundle-root-accepts/outputs"
 rm "$STORE/bundle-anchors.pem"; mkdir "$STORE/bundle-anchors.pem"
 run "$K/001-bundle-root-accepts/chain.pem"
 want "an anchor file that is a directory is a broken store" store-broken "contains:$STORE/bundle-anchors.pem"
+
+# spec: CONSUMER.md rules 2, 3 and 5 -- a format-2 store's deny may name a certificate by tbs-sha256,
+#       the SHA-256 of its tbsCertificate as its bytes hold it; that line in a format-1 store is
+#       malformed.
+"$C/bin/openssl" x509 -in "$K/001-bundle-root-accepts/chain.pem" -outform DER -out "$W/leaf.der" 2> "$W/log" \
+  || fail "cannot read 001's leaf: $(cat "$W/log")"
+tbs="$("$C/bin/openssl" asn1parse -inform DER -in "$W/leaf.der" 2> "$W/log" | sed -n 's/^ *4:d=1 *hl= *\([0-9]*\) *l= *\([0-9]*\) *cons: *SEQUENCE.*/\1 \2/p')"
+[ -n "$tbs" ] || fail "cannot find 001's leaf's tbsCertificate: $(cat "$W/log")"
+dd if="$W/leaf.der" of="$W/tbs.der" bs=1 skip=4 count=$((${tbs% *} + ${tbs#* })) 2> /dev/null || fail "cannot cut the tbsCertificate"
+TBS256="$("$C/bin/openssl" dgst -sha256 -r "$W/tbs.der" | cut -d' ' -f1)"
+[ ${#TBS256} = 64 ] || fail "no tbs-sha256 for 001's leaf"
+store "$K/001-bundle-root-accepts/outputs"
+echo 'mavergreen-trust 2' > "$STORE/format"
+run "$K/001-bundle-root-accepts/chain.pem"
+want "a format-2 store with no tbs-sha256 lines reads as format 1 does" accept empty
+echo "tbs-sha256 $TBS256" > "$STORE/deny"
+run "$K/001-bundle-root-accepts/chain.pem"
+want "a format-2 store denies by tbs-sha256" denied empty
+store "$K/001-bundle-root-accepts/outputs"
+echo "tbs-sha256 $TBS256" > "$STORE/deny"
+run "$K/001-bundle-root-accepts/chain.pem"
+want "a tbs-sha256 line in a format-1 store is malformed" store-broken "contains:$STORE/deny"
 
 # spec: CONSUMER.md rule 4 -- a non-self-signed anchor is trusted where it sits, even when the caller
 #       loaded the same certificate, without that trust, before the defaults.
