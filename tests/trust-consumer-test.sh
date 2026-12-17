@@ -2,7 +2,7 @@
 # platform: macOS-only -- it runs the tree's Mach-O, relocated so that libcrypto reads a ca-certs
 #   beside it (patches/0002-mavergreen-trust-libcrypto.patch)
 #   usage: sh tests/trust-consumer-test.sh [PREFIX [TRUST_CASES]]
-#          openssl35 against ca-certs' consumer table (CONSUMER.md, formats `mavergreen-trust 1` and `2`).
+#          openssl35 against ca-certs' consumer table (CONSUMER.md, formats `mavergreen-trust 1`, `2` and `3`).
 #          PREFIX is the openssl35 tree (the installed /usr/local/mavergreen/openssl35 in CI; empty
 #          or absent: the tree build/build.sh merged under $MAVERICKS_BUILD_ROOT, and a skip (77)
 #          when there is none). TRUST_CASES is the table (default: the installed
@@ -175,7 +175,7 @@ echo "tbs-sha256 $TBS256" > "$STORE/deny"
 run "$K/001-bundle-root-accepts/chain.pem"
 want "a tbs-sha256 line in a format-1 store is malformed" store-broken "contains:$STORE/deny"
 
-# Format 3 keeps the global rules and scopes only the prefixed rows.
+# spec: ca-certs trust-cases/CONSUMER.md rules 2 and 5 -- format 3 keeps the global rules and scopes only the prefixed rows.
 echo 'mavergreen-trust 3' > "$STORE/format"
 echo "host other.test tbs-sha256 $TBS256" > "$STORE/deny"
 run "$K/001-bundle-root-accepts/chain.pem"
