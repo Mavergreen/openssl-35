@@ -58,7 +58,7 @@
                  ok = (X509_load_cert_crl_file_ex(ctx, file, X509_FILETYPE_PEM,
 --- a/crypto/x509/x509_mavergreen_trust.c
 +++ b/crypto/x509/x509_mavergreen_trust.c
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,469 @@
 +/*
 + * Not from upstream OpenSSL: openssl-35 (Mavergreen) carries this in its patches/, under OpenSSL's
 + * Apache License 2.0.
@@ -465,7 +465,7 @@
 + * would use the old process snapshot. Identical recompilations are harmless.
 + * Otherwise 1 requests a fresh chain, 0 permits normal resumption.
 + */
-+int ossl_x509_mavergreen_full_handshake(int unverified)
++int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin)
 +{
 +    int state = ossl_x509_mavergreen_trust_state();
 +    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32];
@@ -495,7 +495,10 @@
 +        if (!same)
 +            return -1;
 +    }
-+    return mgt_deny.hosts != NULL || (unverified && mgt_deny.count != 0);
++    if (mgt_deny.hosts != NULL || (unverified && mgt_deny.count != 0))
++        return 1;
++    /* Only global rules remain. Recheck a callback's cached leaf before reuse. */
++    return pin != NULL && mgt_denied(NULL, NULL, pin) != 0;
 +}
 +
 +/*
@@ -669,7 +672,7 @@
 +int ossl_x509_mavergreen_trust_add_anchors(X509_STORE *store, OSSL_LIB_CTX *libctx,
 +    const char *propq);
 +int ossl_x509_mavergreen_trust_denied(X509_STORE_CTX *ctx, X509 *x);
-+int ossl_x509_mavergreen_full_handshake(int unverified);
++int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin);
 +int ossl_x509_mavergreen_tls_check(X509_STORE_CTX *ctx, X509_VERIFY_PARAM *param,
 +    const char *sni, X509 *leaf);
 +
@@ -785,7 +788,7 @@
 +
 +    /* A cached client certificate also needs a fresh check under a deny policy. */
 +    if (ret->peer != NULL) {
-+        int mgt = ossl_x509_mavergreen_full_handshake(!ret->mgt_checked);
++        int mgt = ossl_x509_mavergreen_full_handshake(!ret->mgt_checked, NULL);
 +
 +        if (mgt < 0) {
 +            SSLfatal(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED);
@@ -816,14 +819,17 @@
  #ifndef OPENSSL_NO_COMP
      SSL_COMP *comp;
  #endif
-@@ -1191,9 +1192,19 @@
+@@ -1191,9 +1192,22 @@
          return CON_FUNC_ERROR;
      }
  
 +    if (sess != NULL && SSL_SESSION_is_resumable(sess)) {
 +        int verified = s->verify_mode != SSL_VERIFY_NONE || sctx->app_verify_callback != NULL;
++        int pin = !verified && s->verify_callback != NULL;
 +
-+        mgt = ossl_x509_mavergreen_full_handshake(verified && !sess->mgt_checked);
++        mgt = ossl_x509_mavergreen_full_handshake(
++            (verified && !sess->mgt_checked) || (pin && sess->peer == NULL),
++            pin ? sess->peer : NULL);
 +        if (mgt < 0) {
 +            SSLfatal(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED);
 +            return CON_FUNC_ERROR;
@@ -837,7 +843,7 @@
          if (s->hello_retry_request == SSL_HRR_NONE
              && !ssl_get_new_session(s, 0)) {
              /* SSLfatal() already called */
-@@ -2119,7 +2130,10 @@
+@@ -2119,7 +2133,10 @@
       */
      ERR_set_mark();
      i = ssl_verify_cert_chain(s, s->session->peer_chain);
@@ -849,7 +855,7 @@
          ERR_clear_last_mark();
          SSLfatal(s, ssl_x509err2alert(s->verify_result),
              SSL_R_CERTIFICATE_VERIFY_FAILED);
-@@ -2168,6 +2182,7 @@
+@@ -2168,6 +2185,7 @@
  
      X509_free(s->session->peer);
      s->session->peer = x;

@@ -8,6 +8,13 @@
 static const char *mode;
 static X509 *substitute;
 
+static int let_pass(int ok, X509_STORE_CTX *ctx)
+{
+    (void)ok;
+    (void)ctx;
+    return 1;
+}
+
 static int rewrite_name(int ok, X509_STORE_CTX *ctx)
 {
     (void)ok;
@@ -82,7 +89,8 @@ static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
     }
     /* Read past any TLS 1.3 NewSessionTicket messages. */
     if (i == 32 || denied || SSL_session_reused(c) != reused
-        || SSL_get_verify_result(c) != X509_V_OK
+        || SSL_get_verify_result(c) != (strcmp(mode, "denied-import") == 0
+                ? X509_V_ERR_CERT_REJECTED : X509_V_OK)
         || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
         goto end;
     if (*session == NULL) {
@@ -109,17 +117,20 @@ int main(int argc, char **argv)
     SSL_CTX *client = SSL_CTX_new(TLS_client_method());
     SSL_CTX *server = SSL_CTX_new(TLS_server_method());
     SSL_SESSION *session = NULL;
-    int version, control, ok;
+    int version, control, ok, ordinary, full;
 
     if ((argc < 5 || argc > 7) || client == NULL || server == NULL)
         return 2;
     version = strcmp(argv[1], "1.2") == 0 ? TLS1_2_VERSION : TLS1_3_VERSION;
     mode = argv[2];
-    control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0;
+    ordinary = strcmp(mode, "clean-import") == 0 || strcmp(mode, "denied-import") == 0;
+    full = strcmp(mode, "import") == 0 || strcmp(mode, "pin-import") == 0;
+    control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0
+        || strcmp(mode, "clean-import") == 0;
     SSL_CTX_set_verify(client, SSL_VERIFY_PEER, NULL);
     if (strcmp(mode, "rewrite") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
-    if (strcmp(mode, "pin") == 0)
+    if (ordinary || strcmp(mode, "pin") == 0 || strcmp(mode, "pin-import") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
     if (argc == 6) {
         FILE *file = fopen(argv[5], "r");
@@ -129,7 +140,8 @@ int main(int argc, char **argv)
         fclose(file);
     }
     if (substitute != NULL || strcmp(mode, "callback") == 0 || strcmp(mode, "clear") == 0
-        || strcmp(mode, "replace") == 0 || strcmp(mode, "pin") == 0)
+        || strcmp(mode, "replace") == 0 || strcmp(mode, "pin") == 0
+        || strcmp(mode, "pin-import") == 0)
         SSL_CTX_set_cert_verify_callback(client, accept_all, NULL);
     if (!SSL_CTX_set_max_proto_version(client, version)
         || !SSL_CTX_set_min_proto_version(client, version)
@@ -138,7 +150,9 @@ int main(int argc, char **argv)
         || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
         return 2;
     ok = connect_pair(client, server, &session, "allowed.test", 0, 0);
-    if (ok && strcmp(mode, "import") == 0) {
+    if (ordinary)
+        SSL_CTX_set_verify(client, SSL_VERIFY_NONE, let_pass);
+    if (ok && (ordinary || full)) {
         unsigned char *data = NULL;
         const unsigned char *in;
         int len = i2d_SSL_SESSION(session, &data);
@@ -153,7 +167,7 @@ int main(int argc, char **argv)
         ok = unlink(argv[5]) == 0 && symlink(argv[6], argv[5]) == 0;
     ok = ok && connect_pair(client, server, &session,
             control ? "allowed.test" : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
-            !control && strcmp(mode, "import") != 0, control);
+            !control && !full, control);
     SSL_SESSION_free(session);
     SSL_CTX_free(client);
     SSL_CTX_free(server);

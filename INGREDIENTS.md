@@ -127,10 +127,11 @@ This reader also supports format 3 for hostname-specific denials.
   ignoring one final dot. With no identity a matching digest still vetoes the chain.
   A broken store or any scoped rule requires a full handshake. With only global rules, a
   verified client or a server checking a cached client certificate can resume a session checked
-  in this process. A serialized session loses that marker and needs a fresh chain. Unverified
-  client connections without an application certificate verifier retain ordinary resumption
-  under global rules. A new generation with a different format or deny file blocks attempted
-  resumption until restart. Ordinary full handshakes still use the process snapshot.
+  in this process. A serialized session loses that marker and needs a fresh chain. Under global
+  rules, a client using `SSL_VERIFY_NONE` with an ordinary verification callback rechecks the cached
+  leaf before resuming. An application certificate verifier still needs the full chain.
+  A new generation with a different format or deny file blocks attempted resumption until restart.
+  Ordinary full handshakes still use the process snapshot.
   `by_store.c` needs no hook: 3.5 has no default store URI.
 - **Linking:** libcrypto links no framework, and nothing else is loaded but `/usr/lib`;
   `tests/macho-contract-test.sh` holds every image to that, and libcrypto to naming

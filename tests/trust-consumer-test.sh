@@ -202,6 +202,8 @@ for version in 1.2 1.3; do
   echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$STORE/deny"
   "$W/tls" "$version" control "$W/cert" "$W/key" || fail "TLS $version cannot resume the control session"
   "$W/tls" "$version" import "$W/cert" "$W/key" || fail "TLS $version imported session skipped a full handshake"
+  "$W/tls" "$version" pin-import "$W/cert" "$W/key" || fail "TLS $version imported pin skipped a full handshake"
+  "$W/tls" "$version" clean-import "$W/cert" "$W/key" || fail "TLS $version callback could not resume clean leaf"
   for policy in identical changed; do
     next="$W/stores/$version-$policy"
     cp -R "$STORE" "$next"
@@ -211,6 +213,8 @@ for version in 1.2 1.3; do
     STORE="$next"
     echo "ok: TLS $version after $policy publication"
   done
+  "$W/tls" "$version" denied-import "$W/cert" "$W/key" || fail "TLS $version callback resumed denied leaf"
+  echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
   echo 'mavergreen-trust 3' > "$STORE/format"
   echo "host denied.test sha256 $hash" > "$STORE/deny"
   "$W/tls" "$version" substitute "$W/cert" "$W/key" "$K/001-bundle-root-accepts/chain.pem" \
