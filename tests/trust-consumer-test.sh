@@ -175,6 +175,52 @@ echo "tbs-sha256 $TBS256" > "$STORE/deny"
 run "$K/001-bundle-root-accepts/chain.pem"
 want "a tbs-sha256 line in a format-1 store is malformed" store-broken "contains:$STORE/deny"
 
+# Format 3 keeps the global rules and scopes only the prefixed rows.
+echo 'mavergreen-trust 3' > "$STORE/format"
+echo "host other.test tbs-sha256 $TBS256" > "$STORE/deny"
+run "$K/001-bundle-root-accepts/chain.pem"
+want "same certificate for another name" accept empty
+run -no-host "$K/001-bundle-root-accepts/chain.pem"
+want "a matching certificate without an identity" denied empty
+run -add-host OTHER.test. "$K/001-bundle-root-accepts/chain.pem"
+want "another reference name matches" denied empty
+echo "host 127.0.0.1 tbs-sha256 $TBS256" > "$STORE/deny"
+run -ip 127.0.0.1 "$K/001-bundle-root-accepts/chain.pem"
+want "matching IP reference" denied empty
+echo "host trust-case.test tbs-sha256 $TBS256" > "$STORE/deny"
+run -always-ok -CAfile "$STORE/bundle-anchors.pem" "$K/001-bundle-root-accepts/chain.pem"
+want "scoped denial survives explicit trust and a permissive callback" denied empty
+
+"$CC" $CFLAGS -I"$P/include" "$R/tests/fixtures/trust-tls-driver.c" $LDFLAGS -L"$C/lib" -lssl -lcrypto -Wl,-rpath,"$C/lib" -o "$W/tls" > "$W/log" 2>&1 \
+  || fail "trust-tls-driver.c does not build: $(cat "$W/log")"
+"$C/bin/openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=allowed.test \
+  -addext 'subjectAltName=DNS:allowed.test,DNS:denied.test' -keyout "$W/key" -out "$W/cert" > "$W/log" 2>&1 \
+  || fail "cannot generate TLS fixture: $(cat "$W/log")"
+hash="$("$C/bin/openssl" x509 -in "$W/cert" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+for version in 1.2 1.3; do
+  echo 'mavergreen-trust 2' > "$STORE/format"
+  echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$STORE/deny"
+  "$W/tls" "$version" control "$W/cert" "$W/key" || fail "TLS $version cannot resume the control session"
+  "$W/tls" "$version" import "$W/cert" "$W/key" || fail "TLS $version imported session skipped a full handshake"
+  for policy in identical changed; do
+    next="$W/stores/$version-$policy"
+    cp -R "$STORE" "$next"
+    if [ "$policy" = changed ]; then echo "sha256 $hash" > "$next/deny"; fi
+    "$W/tls" "$version" "$policy" "$W/cert" "$W/key" "$W/ca-certs/var/trust/system/current" "$next" \
+      || fail "TLS $version after $policy publication"
+    STORE="$next"
+    echo "ok: TLS $version after $policy publication"
+  done
+  echo 'mavergreen-trust 3' > "$STORE/format"
+  echo "host denied.test sha256 $hash" > "$STORE/deny"
+  "$W/tls" "$version" substitute "$W/cert" "$W/key" "$K/001-bundle-root-accepts/chain.pem" \
+    || fail "TLS $version replacement chain hid original peer"
+  for mode in sni name missing callback clear replace rewrite pin; do
+    "$W/tls" "$version" "$mode" "$W/cert" "$W/key" || fail "TLS $version $mode"
+    echo "ok: TLS $version with explicit CA, session and $mode"
+  done
+done
+
 # spec: CONSUMER.md rule 4 -- a non-self-signed anchor is trusted where it sits, even when the caller
 #       loaded the same certificate, without that trust, before the defaults.
 store "$K/003-trustasroot-intermediate-accepts/outputs"

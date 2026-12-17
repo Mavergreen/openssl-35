@@ -1,0 +1,162 @@
+/* Two in-memory TLS clients share a session, with explicit trust. */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+static const char *mode;
+static X509 *substitute;
+
+static int rewrite_name(int ok, X509_STORE_CTX *ctx)
+{
+    (void)ok;
+    return X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(ctx), "allowed.test", 0);
+}
+
+static int accept_all(X509_STORE_CTX *ctx, void *arg)
+{
+    (void)arg;
+
+    if (substitute != NULL) {
+        STACK_OF(X509) *chain = sk_X509_new_null();
+
+        if (chain == NULL || !sk_X509_push(chain, substitute) || !X509_up_ref(substitute)) {
+            sk_X509_free(chain);
+            return 0;
+        }
+        X509_STORE_CTX_set0_verified_chain(ctx, chain);
+    }
+    if (strcmp(mode, "clear") == 0)
+        X509_STORE_CTX_set0_param(ctx, NULL);
+    if (strcmp(mode, "replace") == 0) {
+        X509_VERIFY_PARAM *param = X509_VERIFY_PARAM_new();
+
+        if (param == NULL || !X509_VERIFY_PARAM_set1_host(param, "allowed.test", 0)) {
+            X509_VERIFY_PARAM_free(param);
+            return 0;
+        }
+        X509_STORE_CTX_set0_param(ctx, param);
+    }
+    return 1;
+}
+
+static int step(SSL *ssl)
+{
+    int rc = SSL_do_handshake(ssl);
+
+    return rc == 1 || SSL_get_error(ssl, rc) == SSL_ERROR_WANT_READ;
+}
+
+static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
+    const char *host, int denied, int reused)
+{
+    BIO *a = NULL, *b = NULL;
+    SSL *c = SSL_new(client), *s = SSL_new(server);
+    int i, ok = 0;
+    char byte;
+
+    if (c == NULL || s == NULL || !BIO_new_bio_pair(&a, 0, &b, 0))
+        goto end;
+    SSL_set_bio(c, a, a);
+    SSL_set_bio(s, b, b);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    if ((*session != NULL && !SSL_set_session(c, *session))
+        || (host != NULL && ((strcmp(mode, "name") == 0 || strcmp(mode, "rewrite") == 0
+                    || strcmp(mode, "replace") == 0)
+                ? !SSL_set1_host(c, host) : !SSL_set_tlsext_host_name(c, host))))
+        goto end;
+    for (i = 0; i < 32; i++) {
+        if (!step(c)) {
+            ok = denied && (strcmp(mode, "changed") == 0
+                    ? ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_CERTIFICATE_VERIFY_FAILED
+                    : SSL_get_verify_result(c) == X509_V_ERR_CERT_REJECTED)
+                && !SSL_session_reused(c);
+            goto end;
+        }
+        if (!step(s))
+            goto end;
+        if (SSL_is_init_finished(c) && SSL_is_init_finished(s))
+            break;
+    }
+    /* Read past any TLS 1.3 NewSessionTicket messages. */
+    if (i == 32 || denied || SSL_session_reused(c) != reused
+        || SSL_get_verify_result(c) != X509_V_OK
+        || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
+        goto end;
+    if (*session == NULL) {
+        *session = SSL_get1_session(c);
+        if (*session == NULL || !SSL_SESSION_is_resumable(*session))
+            goto end;
+    }
+    SSL_shutdown(c);
+    SSL_shutdown(s);
+    ok = 1;
+ end:
+    if (!ok) {
+        fprintf(stderr, "host %s: verify %ld, reused %d\n", host ? host : "(none)",
+            c ? SSL_get_verify_result(c) : -1L, c ? SSL_session_reused(c) : -1);
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_free(c);
+    SSL_free(s);
+    return ok;
+}
+
+int main(int argc, char **argv)
+{
+    SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *server = SSL_CTX_new(TLS_server_method());
+    SSL_SESSION *session = NULL;
+    int version, control, ok;
+
+    if ((argc < 5 || argc > 7) || client == NULL || server == NULL)
+        return 2;
+    version = strcmp(argv[1], "1.2") == 0 ? TLS1_2_VERSION : TLS1_3_VERSION;
+    mode = argv[2];
+    control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0;
+    SSL_CTX_set_verify(client, SSL_VERIFY_PEER, NULL);
+    if (strcmp(mode, "rewrite") == 0)
+        SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
+    if (strcmp(mode, "pin") == 0)
+        SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    if (argc == 6) {
+        FILE *file = fopen(argv[5], "r");
+
+        if (file == NULL || (substitute = PEM_read_X509(file, NULL, NULL, NULL)) == NULL)
+            return 2;
+        fclose(file);
+    }
+    if (substitute != NULL || strcmp(mode, "callback") == 0 || strcmp(mode, "clear") == 0
+        || strcmp(mode, "replace") == 0 || strcmp(mode, "pin") == 0)
+        SSL_CTX_set_cert_verify_callback(client, accept_all, NULL);
+    if (!SSL_CTX_set_max_proto_version(client, version)
+        || !SSL_CTX_set_min_proto_version(client, version)
+        || !SSL_CTX_load_verify_locations(client, argv[3], NULL)
+        || !SSL_CTX_use_certificate_file(server, argv[3], SSL_FILETYPE_PEM)
+        || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
+        return 2;
+    ok = connect_pair(client, server, &session, "allowed.test", 0, 0);
+    if (ok && strcmp(mode, "import") == 0) {
+        unsigned char *data = NULL;
+        const unsigned char *in;
+        int len = i2d_SSL_SESSION(session, &data);
+
+        SSL_SESSION_free(session);
+        in = data;
+        session = len > 0 ? d2i_SSL_SESSION(NULL, &in, len) : NULL;
+        OPENSSL_free(data);
+        ok = session != NULL && SSL_SESSION_is_resumable(session);
+    }
+    if (ok && argc == 7)
+        ok = unlink(argv[5]) == 0 && symlink(argv[6], argv[5]) == 0;
+    ok = ok && connect_pair(client, server, &session,
+            control ? "allowed.test" : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
+            !control && strcmp(mode, "import") != 0, control);
+    SSL_SESSION_free(session);
+    SSL_CTX_free(client);
+    SSL_CTX_free(server);
+    X509_free(substitute);
+    return !ok;
+}

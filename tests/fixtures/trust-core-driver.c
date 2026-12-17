@@ -64,7 +64,7 @@ int main(int argc, char **argv)
     unsigned long uid = (unsigned long)getuid();
     OSSL_MGT_DENY d;
     unsigned char s256[OSSL_MGT_SHA256_LEN], s1[OSSL_MGT_SHA1_LEN], other256[OSSL_MGT_SHA256_LEN];
-    char line[256];
+    char line[512];
 
     if (argc != 2 || realpath(argv[1], root) == NULL) {
         printf("FAIL: usage: trust-core-driver SCRATCHDIR\n");
@@ -77,7 +77,8 @@ int main(int argc, char **argv)
     CHECK(fmt("mavergreen-trust 1\nanything\n") == 1, "later lines are not the format's");
     CHECK(fmt("mavergreen-trust 2\n") == 2, "version 2");
     CHECK(fmt("mavergreen-trust 2") == 2, "version 2 at EOF");
-    CHECK(fmt("mavergreen-trust 3\n") == 0, "version 3");
+    CHECK(fmt("mavergreen-trust 3\n") == 3, "version 3");
+    CHECK(fmt("mavergreen-trust 4\n") == 0, "version 4");
     CHECK(fmt("mavergreen-trust 0\n") == 0, "version 0");
     CHECK(fmt("mavergreen-trust 20\n") == 0, "version 20");
     CHECK(fmt("mavergreen-trust 1 \n") == 0, "trailing space");
@@ -87,9 +88,9 @@ int main(int argc, char **argv)
     end();
 
     begin("deny: empty and comments");
-    CHECK(deny("", &d) == 1 && d.n_sha256 == 0 && d.n_sha1 == 0, "an empty deny is well-formed and empty");
+    CHECK(deny("", &d) == 1 && d.count == 0, "an empty deny is well-formed and empty");
     ossl_mgt_deny_free(&d);
-    CHECK(deny("# only a comment\n\n\n", &d) == 1 && d.n_sha256 == 0 && d.n_sha1 == 0, "comments and blanks");
+    CHECK(deny("# only a comment\n\n\n", &d) == 1 && d.count == 0, "comments and blanks");
     ossl_mgt_deny_free(&d);
     end();
 
@@ -99,27 +100,27 @@ int main(int argc, char **argv)
     unhex(H40, s1, sizeof(s1));
     memset(other256, 0x5a, sizeof(other256));
     CHECK(deny(line, &d) == 1, "parses");
-    CHECK(d.n_sha256 == 1 && d.n_sha1 == 1, "one of each");
-    CHECK(ossl_mgt_deny_has(&d, s256, NULL, NULL) == 1, "the sha256 is denied");
-    CHECK(ossl_mgt_deny_has(&d, NULL, s1, NULL) == 1, "the sha1 is denied");
-    CHECK(ossl_mgt_deny_has(&d, other256, NULL, NULL) == 0, "another digest is not");
-    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256) == 0, "a sha256 line does not deny that tbs-sha256");
+    CHECK(d.count == 2, "one of each");
+    CHECK(ossl_mgt_deny_has(&d, s256, NULL, NULL, NULL) == 1, "the sha256 is denied");
+    CHECK(ossl_mgt_deny_has(&d, NULL, s1, NULL, NULL) == 1, "the sha1 is denied");
+    CHECK(ossl_mgt_deny_has(&d, other256, NULL, NULL, NULL) == 0, "another digest is not");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256, NULL) == 0, "a sha256 line does not deny that tbs-sha256");
     ossl_mgt_deny_free(&d);
     snprintf(line, sizeof(line), "sha1 %s", H40);
-    CHECK(deny(line, &d) == 1 && d.n_sha1 == 1, "a last line without LF");
+    CHECK(deny(line, &d) == 1 && d.count == 1, "a last line without LF");
     ossl_mgt_deny_free(&d);
     end();
 
     begin("deny: tbs-sha256 in format 2");
     snprintf(line, sizeof(line), "sha256 %s\ntbs-sha256 %s\n", H64, "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a");
     CHECK(deny_v(line, 2, &d) == 1, "parses");
-    CHECK(d.n_sha256 == 1 && d.n_tbs_sha256 == 1, "one sha256, one tbs-sha256");
-    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, other256) == 1, "the tbs-sha256 is denied");
-    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256) == 0, "a sha256 line does not deny that tbs-sha256");
-    CHECK(ossl_mgt_deny_has(&d, other256, NULL, NULL) == 0, "a tbs-sha256 line does not deny that sha256");
+    CHECK(d.count == 2 && d.has_tbs, "one sha256, one tbs-sha256");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, other256, NULL) == 1, "the tbs-sha256 is denied");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256, NULL) == 0, "a sha256 line does not deny that tbs-sha256");
+    CHECK(ossl_mgt_deny_has(&d, other256, NULL, NULL, NULL) == 0, "a tbs-sha256 line does not deny that sha256");
     ossl_mgt_deny_free(&d);
     snprintf(line, sizeof(line), "sha256 %s\nsha1 %s\n", H64, H40);
-    CHECK(deny_v(line, 2, &d) == 1 && d.n_tbs_sha256 == 0, "format 2 without tbs lines");
+    CHECK(deny_v(line, 2, &d) == 1 && !d.has_tbs, "format 2 without tbs lines");
     ossl_mgt_deny_free(&d);
     snprintf(line, sizeof(line), "tbs-sha256 %s\n", H64);
     CHECK(malformed_v(line, 1), "a tbs-sha256 line in a format-1 store");
@@ -129,6 +130,37 @@ int main(int argc, char **argv)
     CHECK(malformed_v(line, 2), "tbs-sha256 uppercase hex");
     snprintf(line, sizeof(line), "tbs-sha1 %s\n", H40);
     CHECK(malformed_v(line, 2), "tbs-sha1");
+    end();
+
+    begin("deny: host rules in format 3");
+    snprintf(line, sizeof(line), "host a-b_1.test sha256 %s\nhost other.test sha1 %s\nhost tbs.test tbs-sha256 %s", H64, H40, H64);
+    CHECK(malformed_v(line, 1) && malformed_v(line, 2), "no scope before format 3");
+    CHECK(deny_v(line, 3, &d) == 1, "parses");
+    CHECK(ossl_mgt_deny_has(&d, s256, NULL, NULL, "A-B_1.TeSt."), "case and terminal dot");
+    CHECK(ossl_mgt_deny_has(&d, NULL, s1, NULL, "other.test"), "sha1");
+    CHECK(ossl_mgt_deny_has(&d, NULL, NULL, s256, "tbs.test"), "tbs-sha256");
+    CHECK(!ossl_mgt_deny_has(&d, s256, s1, s256, "sub.other.test"), "no suffix match");
+    CHECK(!ossl_mgt_deny_has(&d, s256, NULL, NULL, "tbs.test"), "no digest type confusion");
+    CHECK(ossl_mgt_deny_has(&d, s256, NULL, NULL, NULL), "unknown peer");
+    CHECK(!ossl_mgt_deny_has(&d, other256, NULL, NULL, NULL), "unknown peer with unrelated hash");
+    ossl_mgt_deny_free(&d);
+    {
+        const char *bad[] = {"", "A", "trailing.", "*.test", "a:b", "a/b", "a b", "a\t", "a\377"};
+        size_t i;
+
+        for (i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+            snprintf(line, sizeof(line), "host %s sha1 %s", bad[i], H40);
+            CHECK(malformed_v(line, 3), "invalid host");
+        }
+    }
+    snprintf(line, sizeof(line), "host %0253d sha1 %s", 1, H40);
+    CHECK(deny_v(line, 3, &d) == 1, "253 bytes");
+    ossl_mgt_deny_free(&d);
+    snprintf(line, sizeof(line), "host %0254d sha1 %s", 1, H40);
+    CHECK(malformed_v(line, 3), "254 bytes");
+    snprintf(line, sizeof(line), "host other.test sha1 %s\nsha256 %s", H40, H64);
+    CHECK(deny_v(line, 3, &d) == 1 && ossl_mgt_deny_has(&d, s256, NULL, NULL, "a.test"), "global denial");
+    ossl_mgt_deny_free(&d);
     end();
 
     begin("deny: malformed");

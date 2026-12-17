@@ -1,0 +1,1 @@
+OpenSSL now honors hostname-specific Never Trust settings in ca-certs format 3. Connections use a full handshake when a cached certificate could bypass a denial. Restart running applications to pick up trust changes.

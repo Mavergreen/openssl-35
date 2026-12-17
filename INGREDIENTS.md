@@ -84,8 +84,8 @@ pkg from it; `packaging/openssl35.standalone-bundled` is empty, since the archiv
 through shipyard's `apply_patches.sh`, to the verified and freshly extracted tree before Configure; a
 patch that does not apply fails the build, naming it. On an OpenSSL bump, refresh any that no longer
 apply against the new source. 0001 and 0002 implement the spec's "Trust": libcrypto's default trust is
-the trust **ca-certs compiles** (ca-certs' `share/ca-certs/trust-cases/CONSUMER.md`, format
-`mavergreen-trust 1`), which every family consumer reads the same way.
+the trust **ca-certs compiles** (ca-certs' `share/ca-certs/trust-cases/CONSUMER.md`).
+This reader also supports format 3 for hostname-specific denials.
 
 - **Why:** one compiler turns the keychain's user, admin and system trust settings and ca-certs' own
   bundle, withdrawn roots and blocked intermediates into one store, and every consumer reaches its
@@ -94,9 +94,10 @@ the trust **ca-certs compiles** (ca-certs' `share/ca-certs/trust-cases/CONSUMER.
   decisions (ca-certs' trust-compiler spec, 2026-12-13): ca-certs is required, `SSL_CERT_FILE` and
   `SSL_CERT_DIR` are dropped, a root is removed by marking it Never Trust, other bundles are not inputs.
 - **`0001-mavergreen-trust-core.patch`** adds `crypto/x509/mavergreen_trust_core.[ch]`, the
-  platform-independent core: the format line (exactly `mavergreen-trust 1`), the deny file (each line
-  blank, a `#` comment, `sha256 <64 lowercase hex>` or `sha1 <40 lowercase hex>`; anything else makes
-  it malformed), and the build a process reads (`var/trust/uid/<uid>/current` if it exists, else
+  platform-independent core. It parses the format line and deny file. Format 1 allows blank lines,
+  `#` comments, `sha256 <64 lowercase hex>` and `sha1 <40 lowercase hex>`. Format 2 adds
+  `tbs-sha256 <64 lowercase hex>`. Format 3 lets any digest carry a `host <name> ` prefix.
+  The core selects the build a process reads (`var/trust/uid/<uid>/current` if it exists, else
   `var/trust/system/current`, resolved once). It uses libc only, so `tests/trust-core-test.sh` builds
   and runs it on any host.
 - **`0002-mavergreen-trust-libcrypto.patch`** adds libcrypto's side (`x509_mavergreen_trust.c`), read
@@ -118,10 +119,18 @@ the trust **ca-certs compiles** (ca-certs' `share/ca-certs/trust-cases/CONSUMER.
   stderr line, `openssl35: <path>: <reason>; trusting nothing`, no anchors, and every verification
   fails with `X509_V_ERR_UNSPECIFIED`, explicit stores included; the process still starts. *Absent*
   (no `var/trust`): upstream's default trust, and on macOS one stderr line saying ca-certs is not
-  installed. **Veto:** `x509_vfy.c` rejects a chain holding a certificate whose SHA-256 or SHA-1 is in
+  installed. **Veto:** `x509_vfy.c` rejects a chain holding a certificate whose digest matches a rule in
   `deny`, with `X509_V_ERR_CERT_REJECTED` at its depth through `verify_cb`, whatever store the caller
   built (`-CAfile` included), also when the chain did not build (the veto is then the reason given),
-  and on a DANE-EE leaf match, which skips chain building. The rest is `build.info` and declarations.
+  and on a DANE-EE leaf match, which skips chain building.
+  Scoped rules compare the exact reference names, IP address and client SNI, folding ASCII case and
+  ignoring one final dot. With no identity a matching digest still vetoes the chain.
+  A broken store or any scoped rule requires a full handshake. With only global rules, a
+  verified client or a server checking a cached client certificate can resume a session checked
+  in this process. A serialized session loses that marker and needs a fresh chain. Unverified
+  client connections without an application certificate verifier retain ordinary resumption
+  under global rules. A new generation with a different format or deny file blocks attempted
+  resumption until restart. Ordinary full handshakes still use the process snapshot.
   `by_store.c` needs no hook: 3.5 has no default store URI.
 - **Linking:** libcrypto links no framework, and nothing else is loaded but `/usr/lib`;
   `tests/macho-contract-test.sh` holds every image to that, and libcrypto to naming

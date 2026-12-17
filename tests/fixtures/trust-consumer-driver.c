@@ -24,6 +24,9 @@
 #include <openssl/x509v3.h>
 
 static const char *cafile = NULL;
+static const char *extra_host = NULL;
+static const char *ip = NULL;
+static int no_host = 0;
 static int dane_ee = 0;
 static int defaults_too = 0;
 static int always_ok = 0;
@@ -81,9 +84,13 @@ static const char *verify_once(X509 *leaf, STACK_OF(X509) *rest)
             || SSL_dane_tlsa_add(ssl, 3, 1, 1, md, mdlen) <= 0)
             goto done;
         X509_STORE_CTX_set0_dane(ctx, SSL_get0_dane(ssl));
-    } else if (!X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(ctx), "trust-case.test", 0)) {
+    } else if (!no_host && !X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(ctx), "trust-case.test", 0)) {
         goto done;
     }
+    if (extra_host != NULL && !X509_VERIFY_PARAM_add1_host(X509_STORE_CTX_get0_param(ctx), extra_host, 0))
+        goto done;
+    if (ip != NULL && !X509_VERIFY_PARAM_set1_ip_asc(X509_STORE_CTX_get0_param(ctx), ip))
+        goto done;
     ok = X509_verify_cert(ctx);
     if (always_ok && ok > 0)
         ok = X509_STORE_CTX_get_error(ctx) == X509_V_OK;
@@ -108,6 +115,12 @@ int main(int argc, char **argv)
     for (i = 1; i < argc - 1; i++) {
         if (strcmp(argv[i], "-CAfile") == 0 && i + 1 < argc - 1)
             cafile = argv[++i];
+        else if (strcmp(argv[i], "-no-host") == 0)
+            no_host = 1;
+        else if (strcmp(argv[i], "-add-host") == 0 && i + 1 < argc - 1)
+            extra_host = argv[++i];
+        else if (strcmp(argv[i], "-ip") == 0 && i + 1 < argc - 1)
+            ip = argv[++i];
         else if (strcmp(argv[i], "-defaults") == 0)
             defaults_too = 1;
         else if (strcmp(argv[i], "-dane-ee") == 0)
