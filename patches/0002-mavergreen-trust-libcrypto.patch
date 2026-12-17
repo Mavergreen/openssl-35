@@ -819,11 +819,13 @@
  #ifndef OPENSSL_NO_COMP
      SSL_COMP *comp;
  #endif
-@@ -1191,9 +1192,22 @@
+@@ -1191,9 +1192,24 @@
          return CON_FUNC_ERROR;
      }
  
-+    if (sess != NULL && SSL_SESSION_is_resumable(sess)) {
++    /* Skip X.509 policy only for a raw public key with no certificate or chain. */
++    if (sess != NULL && SSL_SESSION_is_resumable(sess)
++        && !(sess->peer_rpk != NULL && sess->peer == NULL && sess->peer_chain == NULL)) {
 +        int verified = s->verify_mode != SSL_VERIFY_NONE || sctx->app_verify_callback != NULL;
 +        int pin = !verified && s->verify_callback != NULL;
 +
@@ -843,7 +845,7 @@
          if (s->hello_retry_request == SSL_HRR_NONE
              && !ssl_get_new_session(s, 0)) {
              /* SSLfatal() already called */
-@@ -2119,7 +2133,10 @@
+@@ -2119,7 +2135,10 @@
       */
      ERR_set_mark();
      i = ssl_verify_cert_chain(s, s->session->peer_chain);
@@ -855,7 +857,7 @@
          ERR_clear_last_mark();
          SSLfatal(s, ssl_x509err2alert(s->verify_result),
              SSL_R_CERTIFICATE_VERIFY_FAILED);
-@@ -2168,6 +2185,7 @@
+@@ -2168,6 +2187,7 @@
  
      X509_free(s->session->peer);
      s->session->peer = x;
