@@ -1,0 +1,163 @@
+--- a/crypto/x509/x509_mavergreen_trust.c
++++ b/crypto/x509/x509_mavergreen_trust.c
+@@ -440,6 +440,34 @@
+     return pin != NULL && mgt_denied(NULL, NULL, pin) != 0;
+ }
+ 
++/*
++ * openssl-35: when ctx's last error is ca-certs' deny, writes the words a TLS refusal carries,
++ * "denied by ca-certs", the certificate's depth and SHA-256, and its subject, and returns 1.
++ * Otherwise writes nothing and returns 0. CONSUMER.md 5: the refusal reads "denied".
++ */
++int ossl_x509_mavergreen_deny_text(X509_STORE_CTX *ctx, char *buf, size_t len)
++{
++    unsigned char md[EVP_MAX_MD_SIZE];
++    unsigned int n = 0, i;
++    char hex[2 * EVP_MAX_MD_SIZE + 1], subject[256];
++    X509 *x = ctx->current_cert;
++
++    if (len == 0 || !ctx->mgt_denied || ctx->error != X509_V_ERR_CERT_REJECTED)
++        return 0;
++    hex[0] = '\0';
++    subject[0] = '\0';
++    if (x != NULL) {
++        if (X509_digest(x, EVP_sha256(), md, &n))
++            for (i = 0; i < n; i++)
++                BIO_snprintf(hex + 2 * i, 3, "%02x", md[i]);
++        if (X509_NAME_oneline(X509_get_subject_name(x), subject, sizeof(subject)) == NULL)
++            subject[0] = '\0';
++    }
++    BIO_snprintf(buf, len, "denied by ca-certs: certificate at depth %d, sha256 %s, subject %s",
++        ctx->error_depth, hex[0] != '\0' ? hex : "unknown", subject[0] != '\0' ? subject : "unknown");
++    return 1;
++}
++
+ /*
+  * Check the original TLS identities after a replacement callback. With no built
+  * chain only the peer leaf is known to participate (a pin, for example).
+@@ -460,6 +488,7 @@
+ 
+         if (denied != 0) {
+             ctx->error = denied > 0 ? X509_V_ERR_CERT_REJECTED : X509_V_ERR_UNSPECIFIED;
++            ctx->mgt_denied = denied > 0;
+             ctx->error_depth = i < 0 ? 0 : i;
+             ctx->current_cert = x;
+             return 0;
+--- a/crypto/x509/x509_vfy.c
++++ b/crypto/x509/x509_vfy.c
+@@ -200,6 +200,7 @@
+         case 0:
+             break;
+         case 1:
++            ctx->mgt_denied = 1;
+             if (!verify_cb_cert(ctx, x, i, X509_V_ERR_CERT_REJECTED))
+                 return 0;
+             break;
+@@ -231,6 +232,7 @@
+         X509 *x = sk_X509_value(ctx->chain, i);
+ 
+         if (ossl_x509_mavergreen_trust_denied(ctx, x) == 1) {
++            ctx->mgt_denied = 1;
+             ctx->error = X509_V_ERR_CERT_REJECTED;
+             ctx->error_depth = i;
+             ctx->current_cert = x;
+@@ -2776,6 +2778,7 @@
+ 
+     ctx->store = store;
+     ctx->mgt_sni = NULL;
++    ctx->mgt_denied = 0;
+     ctx->cert = x509;
+     ctx->untrusted = chain;
+     ctx->crls = NULL;
+--- a/include/crypto/x509.h
++++ b/include/crypto/x509.h
+@@ -285,6 +285,7 @@
+     OSSL_LIB_CTX *libctx;
+     char *propq;
+     const char *mgt_sni; /* Borrowed from the client verification call */
++    int mgt_denied; /* Its X509_V_ERR_CERT_REJECTED is ca-certs' deny, at error_depth */
+ };
+ 
+ /* PKCS#8 private key info structure */
+@@ -407,6 +408,7 @@
+     const char *propq);
+ int ossl_x509_mavergreen_trust_denied(X509_STORE_CTX *ctx, X509 *x);
+ int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin);
++int ossl_x509_mavergreen_deny_text(X509_STORE_CTX *ctx, char *buf, size_t len);
+ int ossl_x509_mavergreen_tls_check(X509_STORE_CTX *ctx, X509_VERIFY_PARAM *param,
+     const char *sni, X509 *leaf);
+ 
+--- a/ssl/ssl_cert.c
++++ b/ssl/ssl_cert.c
+@@ -525,6 +525,8 @@
+     if (sk != NULL && !ossl_x509_mavergreen_tls_check(ctx, mgt_param, mgt_sni, x))
+         i = 0;
+     s->verify_result = X509_STORE_CTX_get_error(ctx);
++    if (!ossl_x509_mavergreen_deny_text(ctx, s->mgt_denied, sizeof(s->mgt_denied)))
++        s->mgt_denied[0] = '\0';
+     OSSL_STACK_OF_X509_free(s->verified_chain);
+     s->verified_chain = NULL;
+ 
+@@ -557,6 +559,7 @@
+  */
+ int ssl_verify_rpk(SSL_CONNECTION *s, EVP_PKEY *rpk)
+ {
++    s->mgt_denied[0] = '\0';
+     return ssl_verify_internal(s, NULL, rpk);
+ }
+ 
+@@ -569,6 +572,7 @@
+  */
+ int ssl_verify_cert_chain(SSL_CONNECTION *s, STACK_OF(X509) *sk)
+ {
++    s->mgt_denied[0] = '\0';
+     return ssl_verify_internal(s, sk, NULL);
+ }
+ 
+--- a/ssl/ssl_local.h
++++ b/ssl/ssl_local.h
+@@ -1581,6 +1581,8 @@
+     /* Verified chain of peer */
+     STACK_OF(X509) *verified_chain;
+     long verify_result;
++    /* openssl-35: why ca-certs denied the peer's chain, for the refusal's error, or "" */
++    char mgt_denied[384];
+     /*
+      * What we put in certificate_authorities extension for TLS 1.3
+      * (ClientHello and CertificateRequest) or just client cert requests for
+--- a/ssl/statem/statem_clnt.c
++++ b/ssl/statem/statem_clnt.c
+@@ -2140,8 +2140,13 @@
+                 && (s->verify_result == X509_V_ERR_CERT_REJECTED
+                     || s->verify_result == X509_V_ERR_UNSPECIFIED)))) {
+         ERR_clear_last_mark();
+-        SSLfatal(s, ssl_x509err2alert(s->verify_result),
+-            SSL_R_CERTIFICATE_VERIFY_FAILED);
++        /* openssl-35: a deny says so (CONSUMER.md 5: the refusal reads "denied"). */
++        if (s->verify_result == X509_V_ERR_CERT_REJECTED && s->mgt_denied[0] != '\0')
++            SSLfatal_data(s, ssl_x509err2alert(s->verify_result),
++                SSL_R_CERTIFICATE_VERIFY_FAILED, "%s", s->mgt_denied);
++        else
++            SSLfatal(s, ssl_x509err2alert(s->verify_result),
++                SSL_R_CERTIFICATE_VERIFY_FAILED);
+         return WORK_ERROR;
+     }
+     ERR_pop_to_mark(); /* but we keep s->verify_result */
+--- a/ssl/statem/statem_srvr.c
++++ b/ssl/statem/statem_srvr.c
+@@ -3806,8 +3806,13 @@
+         EVP_PKEY *pkey;
+         i = ssl_verify_cert_chain(s, sk);
+         if (i <= 0) {
+-            SSLfatal(s, ssl_x509err2alert(s->verify_result),
+-                SSL_R_CERTIFICATE_VERIFY_FAILED);
++            /* openssl-35: a deny says so (CONSUMER.md 5: the refusal reads "denied"). */
++            if (s->verify_result == X509_V_ERR_CERT_REJECTED && s->mgt_denied[0] != '\0')
++                SSLfatal_data(s, ssl_x509err2alert(s->verify_result),
++                    SSL_R_CERTIFICATE_VERIFY_FAILED, "%s", s->mgt_denied);
++            else
++                SSLfatal(s, ssl_x509err2alert(s->verify_result),
++                    SSL_R_CERTIFICATE_VERIFY_FAILED);
+             goto err;
+         }
+         pkey = X509_get0_pubkey(sk_X509_value(sk, 0));

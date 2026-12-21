@@ -1,0 +1,1 @@
+A program whose certificate check lets every error through, as node's does, now gets an error saying ca-certs denied the certificate, not a bare verify failure.

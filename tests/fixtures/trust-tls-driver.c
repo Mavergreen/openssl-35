@@ -48,6 +48,20 @@ static int accept_all(X509_STORE_CTX *ctx, void *arg)
     return 1;
 }
 
+/*
+ * spec: ca-certs CONSUMER.md 5, "the refusal reads 'denied'" and "Denied is the last word" -- a
+ * refused chain's error names the deny, and SSL_get_verify_result reads X509_V_ERR_CERT_REJECTED.
+ */
+static int names_deny(void)
+{
+    const char *data = NULL;
+    int flags = 0;
+
+    return ERR_GET_REASON(ERR_peek_last_error_data(&data, &flags)) == SSL_R_CERTIFICATE_VERIFY_FAILED
+        && (flags & ERR_TXT_STRING) != 0 && data != NULL
+        && strstr(data, "denied by ca-certs: certificate at depth 0, sha256 ") != NULL;
+}
+
 static int step(SSL *ssl)
 {
     int rc = SSL_do_handshake(ssl);
@@ -78,7 +92,7 @@ static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
         if (!step(c)) {
             ok = denied && (strcmp(mode, "changed") == 0
                     ? ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_CERTIFICATE_VERIFY_FAILED
-                    : SSL_get_verify_result(c) == X509_V_ERR_CERT_REJECTED)
+                    : SSL_get_verify_result(c) == X509_V_ERR_CERT_REJECTED && names_deny())
                 && !SSL_session_reused(c);
             goto end;
         }
@@ -105,6 +119,47 @@ static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
     if (!ok) {
         fprintf(stderr, "host %s: verify %ld, reused %d\n", host ? host : "(none)",
             c ? SSL_get_verify_result(c) : -1L, c ? SSL_session_reused(c) : -1);
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_free(c);
+    SSL_free(s);
+    return ok;
+}
+
+/*
+ * The server's side: a server that requests a client certificate under a callback that lets every
+ * error pass refuses a denied one, and says so.
+ */
+static int client_cert(SSL_CTX *client, SSL_CTX *server, const char *cert, const char *key)
+{
+    BIO *a = NULL, *b = NULL;
+    SSL *c = NULL, *s = NULL;
+    int i, ok = 0;
+
+    /* An SSL takes its context's verify settings when it is made. */
+    SSL_CTX_set_verify(server, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, let_pass);
+    SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    if (!SSL_CTX_load_verify_locations(server, cert, NULL)
+        || (c = SSL_new(client)) == NULL || (s = SSL_new(server)) == NULL
+        || !BIO_new_bio_pair(&a, 0, &b, 0)
+        || !SSL_use_certificate_file(c, cert, SSL_FILETYPE_PEM)
+        || !SSL_use_PrivateKey_file(c, key, SSL_FILETYPE_PEM))
+        goto end;
+    SSL_set_bio(c, a, a);
+    SSL_set_bio(s, b, b);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    for (i = 0; i < 32; i++) {
+        if (!step(s)) {
+            ok = SSL_get_verify_result(s) == X509_V_ERR_CERT_REJECTED && names_deny();
+            goto end;
+        }
+        if (!step(c))
+            goto end;
+    }
+ end:
+    if (!ok) {
+        fprintf(stderr, "client-cert: server verify %ld\n", s ? SSL_get_verify_result(s) : -1L);
         ERR_print_errors_fp(stderr);
     }
     SSL_free(c);
@@ -149,6 +204,20 @@ int main(int argc, char **argv)
         || !SSL_CTX_use_certificate_file(server, argv[3], SSL_FILETYPE_PEM)
         || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
         return 2;
+    /*
+     * spec: ca-certs trust-cases 041-denied-leaf, under node's TLS client: SSL_VERIFY_PEER with a
+     * callback that lets every error pass. The first handshake is refused, at once, as denied.
+     */
+    if (strcmp(mode, "permissive") == 0 || strcmp(mode, "client-cert") == 0) {
+        SSL_CTX_set_verify(client, SSL_VERIFY_PEER, let_pass);
+        ok = strcmp(mode, "permissive") == 0
+            ? connect_pair(client, server, &session, "allowed.test", 1, 0)
+            : client_cert(client, server, argv[3], argv[4]);
+        SSL_SESSION_free(session);
+        SSL_CTX_free(client);
+        SSL_CTX_free(server);
+        return !ok;
+    }
     ok = connect_pair(client, server, &session, "allowed.test", 0, 0);
     if (ordinary)
         SSL_CTX_set_verify(client, SSL_VERIFY_NONE, let_pass);
