@@ -188,16 +188,24 @@ This reader also supports format 3 for hostname-specific denials.
   `parallel/test-macos-app-sandbox` on 10.9. `tests/relocation-test.sh` starts a node-like driver
   against a copy whose `openssl.cnf` is mode 000, and with `OPENSSL_CONF` naming it.
   **Upward:** a candidate for upstream, which tolerates `ENOENT` alone.
-- **`0006-mavergreen-trust-deny-named.patch`** (`ssl/`, `crypto/x509/`, every platform) makes a TLS
-  refusal of a denied chain say so. 0002's veto aborts the handshake on a deny even under a
-  verification callback that lets every error pass (node's), but the error was upstream's bare
-  `SSL_R_CERTIFICATE_VERIFY_FAILED`, the same as any other verify failure, and the client never stores
-  the peer, so node could not read the deny at all (nodejs-24#38: its probe waited 15 s on a handshake
-  that had failed in 9 ms). The store context now marks a `X509_V_ERR_CERT_REJECTED` that ca-certs' deny
-  set (`mgt_denied`), and where the client refuses a server's chain, or a server a client's, that error
-  carries `denied by ca-certs: certificate at depth N, sha256 HEX, subject /...`.
-  `SSL_get_verify_result` still reads `X509_V_ERR_CERT_REJECTED`, and the alert is still
-  bad_certificate. A rejection that is not ca-certs' deny is unchanged. CONSUMER.md 5: "the refusal
-  reads 'denied'" and "Denied is the last word". `tests/trust-consumer-test.sh` holds every denied TLS
-  mode to the text and the verify result, and adds 041's rule under node's callback, client and server.
-  **Upward:** none; the deny is ours.
+- **`0006-mavergreen-trust-deny-named.patch`** (`ssl/`, `crypto/x509/`, every platform) makes every TLS
+  refusal ca-certs causes say why. 0002 aborts a handshake whose chain ca-certs denies, or any chain
+  under a broken store, even under a verification callback that lets every error pass (node's), and
+  refuses a resumption after a new generation changed the policy; each raised upstream's bare
+  `SSL_R_CERTIFICATE_VERIFY_FAILED`, like any other verify failure, and a client that aborts never
+  stores the peer, so node could read nothing (nodejs-24#38: its probe waited 15 s on a handshake that
+  had failed in 9 ms). Now, where a client refuses a server's chain or a server a client's, the error
+  carries `denied by ca-certs: certificate at depth N, sha256 HEX, subject /...` for a deny the store
+  context marked (`mgt_denied`), or `ca-certs store is broken: <path>: <reason>` (`mgt_say`'s words,
+  kept once inside `mgt_load`'s `RUN_ONCE` and read only after it) when the store really is broken,
+  never for another `X509_V_ERR_UNSPECIFIED`; a refused resumption, client or server, carries `ca-certs trust changed since
+  this process read it: restart the program to use it`. `SSL_get_verify_result` still reads
+  `X509_V_ERR_CERT_REJECTED` or `X509_V_ERR_UNSPECIFIED`, and the alerts are unchanged. A rejection
+  ca-certs did not make is unchanged. These are all the aborts 0001-0005 add (`statem_clnt.c` twice,
+  `statem_srvr.c` through `ssl_cert.c`, `ssl_sess.c`). CONSUMER.md 3 and 5: "the refusal reads
+  'denied'", "Denied is the last word". `tests/trust-consumer-test.sh` holds every refusing TLS mode to
+  its words and verify result, and runs 041's and 050's rules under node's callback, client and
+  server, each on its own store, plus a denied intermediate (depth 1 and its sha256) and a
+  host-scoped deny; an untrusted leaf, and an application's own `X509_V_ERR_UNSPECIFIED` on a sound
+  store, carry none of these words. The server's refused resumption has no TLS test.
+  **Upward:** none; the trust is ours.

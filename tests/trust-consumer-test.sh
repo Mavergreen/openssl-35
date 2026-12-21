@@ -33,7 +33,12 @@
 #            - over TLS, a denied leaf (041's rule) under a callback that lets every error pass, as
 #              node's does, is refused at once, client and server, with SSL_get_verify_result
 #              X509_V_ERR_CERT_REJECTED and an error that reads "denied by ca-certs"; every other
-#              denied TLS mode is held to the same text.
+#              denied TLS mode is held to the same text. A broken store under that callback is
+#              refused the same way with X509_V_ERR_UNSPECIFIED and "ca-certs store is broken", and
+#              a resumption after the policy changed with "ca-certs trust changed". A denied
+#              intermediate names depth 1 and its sha256, a host-scoped deny is refused the same
+#              way, and an untrusted leaf, or an application's own X509_V_ERR_UNSPECIFIED on a
+#              sound store, carries none of ca-certs' words.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 fail() { echo "FAIL: $1"; exit 1; }
@@ -201,6 +206,20 @@ want "scoped denial survives explicit trust and a permissive callback" denied em
   -addext 'subjectAltName=DNS:allowed.test,DNS:denied.test' -keyout "$W/key" -out "$W/cert" > "$W/log" 2>&1 \
   || fail "cannot generate TLS fixture: $(cat "$W/log")"
 hash="$("$C/bin/openssl" x509 -in "$W/cert" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n' > "$W/ca.ext"
+printf 'subjectAltName=DNS:allowed.test\n' > "$W/leaf.ext"
+{ "$C/bin/openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=deny-root \
+    -addext 'basicConstraints=critical,CA:TRUE' -keyout "$W/rkey" -out "$W/root" \
+  && "$C/bin/openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=deny-intermediate \
+    -keyout "$W/ikey" -out "$W/icsr" \
+  && "$C/bin/openssl" x509 -req -in "$W/icsr" -CA "$W/root" -CAkey "$W/rkey" -set_serial 2 -days 1 \
+    -extfile "$W/ca.ext" -out "$W/inter" \
+  && "$C/bin/openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=allowed.test \
+    -keyout "$W/lkey" -out "$W/lcsr" \
+  && "$C/bin/openssl" x509 -req -in "$W/lcsr" -CA "$W/inter" -CAkey "$W/ikey" -set_serial 3 -days 1 \
+    -extfile "$W/leaf.ext" -out "$W/leaf"; } > "$W/log" 2>&1 || fail "cannot generate the chain fixture: $(cat "$W/log")"
+cat "$W/leaf" "$W/inter" > "$W/chain"
+ihash="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 for version in 1.2 1.3; do
   echo 'mavergreen-trust 2' > "$STORE/format"
   echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$STORE/deny"
@@ -221,11 +240,34 @@ for version in 1.2 1.3; do
   echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback
   #       that lets every error pass (node's TLS client): refused at once, SSL_get_verify_result is
-  #       X509_V_ERR_CERT_REJECTED, and the error reads denied.
+  #       X509_V_ERR_CERT_REJECTED, and the error reads denied. Each case below sets its own store.
+  echo 'mavergreen-trust 2' > "$STORE/format"
+  echo "sha256 $hash" > "$STORE/deny"
   "$W/tls" "$version" permissive "$W/cert" "$W/key" || fail "TLS $version permissive callback: a denied leaf is not refused as denied"
   echo "ok: TLS $version a denied leaf under a callback that lets every error pass is refused as denied"
   "$W/tls" "$version" client-cert "$W/cert" "$W/key" || fail "TLS $version permissive server: a denied client leaf is not refused as denied"
   echo "ok: TLS $version a server under a callback that lets every error pass refuses a denied client leaf as denied"
+  echo "sha256 $ihash" > "$STORE/deny"
+  "$W/tls" "$version" permissive-depth "$W/chain" "$W/lkey" "$ihash" \
+    || fail "TLS $version permissive callback: a denied intermediate is not refused as denied at depth 1"
+  echo "ok: TLS $version a denied intermediate is refused as denied, naming depth 1 and its sha256"
+  echo 'mavergreen-trust 3' > "$STORE/format"
+  echo "host allowed.test sha256 $hash" > "$STORE/deny"
+  "$W/tls" "$version" permissive "$W/cert" "$W/key" || fail "TLS $version permissive callback: a host-scoped deny is not refused as denied"
+  echo "ok: TLS $version a host-scoped deny under a callback that lets every error pass is refused as denied"
+  # spec: ca-certs CONSUMER.md rule 3 -- 050-unknown-format's broken store under the same callback:
+  #       refused at once, X509_V_ERR_UNSPECIFIED, and the error says the store is broken, and why.
+  echo junk > "$STORE/format"
+  "$W/tls" "$version" broken "$W/cert" "$W/key" || fail "TLS $version permissive callback: a broken store is not refused as broken"
+  echo "ok: TLS $version a broken store under a callback that lets every error pass is refused as broken"
+  "$W/tls" "$version" broken-client-cert "$W/cert" "$W/key" || fail "TLS $version permissive server: a broken store is not refused as broken"
+  echo "ok: TLS $version a server under a callback that lets every error pass refuses a client leaf as broken"
+  echo 'mavergreen-trust 2' > "$STORE/format"
+  echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$STORE/deny"
+  "$W/tls" "$version" untrusted "$W/cert" "$W/key" || fail "TLS $version an untrusted leaf's refusal names ca-certs"
+  echo "ok: TLS $version an untrusted leaf's refusal says nothing of ca-certs"
+  "$W/tls" "$version" app-unspecified "$W/cert" "$W/key" || fail "TLS $version an application's X509_V_ERR_UNSPECIFIED names ca-certs"
+  echo "ok: TLS $version an application's X509_V_ERR_UNSPECIFIED on a sound store says nothing of ca-certs"
   echo 'mavergreen-trust 3' > "$STORE/format"
   echo "host denied.test sha256 $hash" > "$STORE/deny"
   "$W/tls" "$version" substitute "$W/cert" "$W/key" "$K/001-bundle-root-accepts/chain.pem" \

@@ -7,12 +7,22 @@
 
 static const char *mode;
 static X509 *substitute;
+/* permissive-depth: the exact words its refusal must carry */
+static char expect_text[256];
 
 static int let_pass(int ok, X509_STORE_CTX *ctx)
 {
     (void)ok;
     (void)ctx;
     return 1;
+}
+
+/* An application's own verifier failing with X509_V_ERR_UNSPECIFIED, on a store that is not broken. */
+static int fail_unspecified(X509_STORE_CTX *ctx, void *arg)
+{
+    (void)arg;
+    X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+    return 0;
 }
 
 static int rewrite_name(int ok, X509_STORE_CTX *ctx)
@@ -49,17 +59,51 @@ static int accept_all(X509_STORE_CTX *ctx, void *arg)
 }
 
 /*
- * spec: ca-certs CONSUMER.md 5, "the refusal reads 'denied'" and "Denied is the last word" -- a
- * refused chain's error names the deny, and SSL_get_verify_result reads X509_V_ERR_CERT_REJECTED.
+ * spec: ca-certs CONSUMER.md 3 and 5 ("the refusal reads 'denied'", "Denied is the last word") --
+ * every refusal ca-certs makes says why: a deny with X509_V_ERR_CERT_REJECTED, a broken store with
+ * X509_V_ERR_UNSPECIFIED and mgt_say's words, a resumption after the policy changed with a restart.
  */
-static int names_deny(void)
+#define DENIED "denied by ca-certs: certificate at depth 0, sha256 "
+#define BROKEN "ca-certs store is broken: "
+#define CHANGED "ca-certs trust changed since this process read it: restart the program to use it"
+
+static int names_refusal(const char *why)
 {
     const char *data = NULL;
     int flags = 0;
 
     return ERR_GET_REASON(ERR_peek_last_error_data(&data, &flags)) == SSL_R_CERTIFICATE_VERIFY_FAILED
-        && (flags & ERR_TXT_STRING) != 0 && data != NULL
-        && strstr(data, "denied by ca-certs: certificate at depth 0, sha256 ") != NULL;
+        && (flags & ERR_TXT_STRING) != 0 && data != NULL && strstr(data, why) != NULL;
+}
+
+/* Whether the last error carries any of ca-certs' words. */
+static int mentions_ca_certs(void)
+{
+    const char *data = NULL;
+    int flags = 0;
+
+    ERR_peek_last_error_data(&data, &flags);
+    return (flags & ERR_TXT_STRING) != 0 && data != NULL && strstr(data, "ca-certs") != NULL;
+}
+
+/* The verify result and words this mode's refusal must have. */
+static int refused_as_expected(SSL *ssl)
+{
+    long v = SSL_get_verify_result(ssl);
+
+    /* A refusal ca-certs did not make keeps upstream's bare error. */
+    if (strcmp(mode, "untrusted") == 0)
+        return v != X509_V_OK && v != X509_V_ERR_CERT_REJECTED && v != X509_V_ERR_UNSPECIFIED
+            && !mentions_ca_certs();
+    if (strcmp(mode, "app-unspecified") == 0)
+        return v == X509_V_ERR_UNSPECIFIED && !mentions_ca_certs();
+    if (expect_text[0] != '\0')
+        return v == X509_V_ERR_CERT_REJECTED && names_refusal(expect_text);
+    if (strcmp(mode, "changed") == 0)
+        return names_refusal(CHANGED);
+    if (strncmp(mode, "broken", 6) == 0)
+        return SSL_get_verify_result(ssl) == X509_V_ERR_UNSPECIFIED && names_refusal(BROKEN);
+    return SSL_get_verify_result(ssl) == X509_V_ERR_CERT_REJECTED && names_refusal(DENIED);
 }
 
 static int step(SSL *ssl)
@@ -90,10 +134,7 @@ static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
         goto end;
     for (i = 0; i < 32; i++) {
         if (!step(c)) {
-            ok = denied && (strcmp(mode, "changed") == 0
-                    ? ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_CERTIFICATE_VERIFY_FAILED
-                    : SSL_get_verify_result(c) == X509_V_ERR_CERT_REJECTED && names_deny())
-                && !SSL_session_reused(c);
+            ok = denied && refused_as_expected(c) && !SSL_session_reused(c);
             goto end;
         }
         if (!step(s))
@@ -128,7 +169,8 @@ static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
 
 /*
  * The server's side: a server that requests a client certificate under a callback that lets every
- * error pass refuses a denied one, and says so.
+ * error pass refuses a denied one (client-cert), or any under a broken store (broken-client-cert),
+ * and says why.
  */
 static int client_cert(SSL_CTX *client, SSL_CTX *server, const char *cert, const char *key)
 {
@@ -151,7 +193,7 @@ static int client_cert(SSL_CTX *client, SSL_CTX *server, const char *cert, const
     SSL_set_accept_state(s);
     for (i = 0; i < 32; i++) {
         if (!step(s)) {
-            ok = SSL_get_verify_result(s) == X509_V_ERR_CERT_REJECTED && names_deny();
+            ok = refused_as_expected(s);
             goto end;
         }
         if (!step(c))
@@ -187,7 +229,12 @@ int main(int argc, char **argv)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
     if (ordinary || strcmp(mode, "pin") == 0 || strcmp(mode, "pin-import") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
-    if (argc == 6) {
+    if (strcmp(mode, "permissive-depth") == 0) {
+        if (argc != 6)
+            return 2;
+        BIO_snprintf(expect_text, sizeof(expect_text),
+            "denied by ca-certs: certificate at depth 1, sha256 %s, subject ", argv[5]);
+    } else if (argc == 6) {
         FILE *file = fopen(argv[5], "r");
 
         if (file == NULL || (substitute = PEM_read_X509(file, NULL, NULL, NULL)) == NULL)
@@ -201,16 +248,25 @@ int main(int argc, char **argv)
     if (!SSL_CTX_set_max_proto_version(client, version)
         || !SSL_CTX_set_min_proto_version(client, version)
         || !SSL_CTX_load_verify_locations(client, argv[3], NULL)
-        || !SSL_CTX_use_certificate_file(server, argv[3], SSL_FILETYPE_PEM)
+        || !SSL_CTX_use_certificate_chain_file(server, argv[3])
         || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
         return 2;
     /*
-     * spec: ca-certs trust-cases/consumer/041-denied-leaf, under node's TLS client: SSL_VERIFY_PEER with a
-     * callback that lets every error pass. The first handshake is refused, at once, as denied.
+     * spec: ca-certs trust-cases/consumer/041-denied-leaf and 050-unknown-format, under node's TLS
+     * client: SSL_VERIFY_PEER with a callback that lets every error pass. The first handshake is
+     * refused, at once, as denied (permissive) or as a broken store (broken).
      */
-    if (strcmp(mode, "permissive") == 0 || strcmp(mode, "client-cert") == 0) {
-        SSL_CTX_set_verify(client, SSL_VERIFY_PEER, let_pass);
-        ok = strcmp(mode, "permissive") == 0
+    if (strcmp(mode, "permissive") == 0 || strcmp(mode, "client-cert") == 0
+        || strcmp(mode, "broken") == 0 || strcmp(mode, "broken-client-cert") == 0
+        || strcmp(mode, "permissive-depth") == 0 || strcmp(mode, "untrusted") == 0
+        || strcmp(mode, "app-unspecified") == 0) {
+        /* untrusted: the default callback and no anchors; app-unspecified: the application's verifier */
+        SSL_CTX_set_verify(client, SSL_VERIFY_PEER, strcmp(mode, "untrusted") == 0 ? NULL : let_pass);
+        if (strcmp(mode, "untrusted") == 0)
+            SSL_CTX_set_cert_store(client, X509_STORE_new());
+        if (strcmp(mode, "app-unspecified") == 0)
+            SSL_CTX_set_cert_verify_callback(client, fail_unspecified, NULL);
+        ok = strcmp(mode, "client-cert") != 0 && strcmp(mode, "broken-client-cert") != 0
             ? connect_pair(client, server, &session, "allowed.test", 1, 0)
             : client_cert(client, server, argv[3], argv[4]);
         SSL_SESSION_free(session);
