@@ -231,6 +231,14 @@ for version in 1.2 1.3; do
   "$W/tls" "$version" import "$W/cert" "$W/key" || fail "TLS $version imported session skipped a full handshake"
   "$W/tls" "$version" pin-import "$W/cert" "$W/key" || fail "TLS $version imported pin skipped a full handshake"
   "$W/tls" "$version" clean-import "$W/cert" "$W/key" || fail "TLS $version callback could not resume clean leaf"
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- under global rules that
+  #       deny nothing here, a session accepted unverified (self-signed, a callback that lets every
+  #       error pass, as node's) resumes, client and server; behind an application certificate
+  #       verifier, which runs no ca-certs check, it takes a full handshake.
+  for mode in unverified unverified-app server-unverified server-unverified-app; do
+    "$W/tls" "$version" "$mode" "$W/cert" "$W/key" || fail "TLS $version $mode: wrong resumption"
+    echo "ok: TLS $version $mode: resumption as upstream's unless ca-certs could not check"
+  done
   for policy in identical changed; do
     next="$W/stores/$version-$policy"
     cp -R "$STORE" "$next"
@@ -250,6 +258,18 @@ for version in 1.2 1.3; do
     || fail "TLS $version server resumed a client session after the policy changed"
   STORE="$next"
   echo "ok: TLS $version server after changed publication"
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- an unverified session
+  #       checked under the old deny list does not resume under a new one, client or server.
+  for mode in unverified-changed server-unverified-changed; do
+    prev="$W/stores/$version-$mode-before"; next="$W/stores/$version-$mode"
+    cp -R "$STORE" "$prev"; cp -R "$STORE" "$next"
+    echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$prev/deny"
+    ln -sfn "$prev" "$W/ca-certs/var/trust/system/current"
+    "$W/tls" "$version" "$mode" "$W/cert" "$W/key" "$W/ca-certs/var/trust/system/current" "$next" \
+      || fail "TLS $version $mode: resumed an unverified session after the policy changed"
+    STORE="$next"
+    echo "ok: TLS $version $mode: refused after the policy changed"
+  done
   "$W/tls" "$version" denied-import "$W/cert" "$W/key" || fail "TLS $version callback resumed denied leaf"
   echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback

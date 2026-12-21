@@ -127,7 +127,7 @@ This reader also supports format 3 for hostname-specific denials.
   ignoring one final dot. With no identity a matching digest still vetoes the chain.
   A broken store or any scoped rule requires a full handshake. With only global rules, a
   verified client or a server checking a cached client certificate can resume a session checked
-  in this process. A serialized session loses that marker and needs a fresh chain. Under global
+  in this process (0007 says what counts as checked). A serialized session loses that marker and needs a fresh chain. Under global
   rules, a client using `SSL_VERIFY_NONE` with an ordinary verification callback rechecks the cached
   leaf before resuming. An application certificate verifier still needs the full chain.
   A new generation with a different format or deny file blocks attempted resumption until restart.
@@ -218,4 +218,26 @@ This reader also supports format 3 for hostname-specific denials.
   behind a leaf's bad signature, standing in for CONSUMER.md row 066 (whose intermediate's own
   signature is not checked here, being a trust anchor), client and server, is refused as denied
   with nothing queued ahead of it, once a direct verification shows upstream queues its error first.
+  **Upward:** none; the trust is ours.
+- **`0007-mavergreen-trust-resume-checked.patch`** (`ssl/`, `crypto/x509/`, every platform) says what
+  "checked" means for 0002's resumption rule. It meant `X509_V_OK`, so a session an application
+  accepted unverified (node's `rejectUnauthorized: false`: a self-signed or untrusted peer under a
+  callback that lets every error pass) never resumed under ca-certs' global deny list, unlike
+  upstream, and node's own resumption tests failed (nodejs-24#38). Since 0006 a deny aborts the
+  handshake under any callback, so what resumption needs is that ca-certs' check ran over this
+  session's chain and denied nothing. `check_mavergreen_deny` records that on the store context
+  (`mgt_clean`) when it finishes; `ssl_cert.c` copies it to the connection (`mgt_chain_checked`)
+  only for a certificate chain whose `X509_verify_cert` on that context returned success; the
+  client and the server set the session's `mgt_checked` from it. Nothing else counts: a raw public
+  key, an application verifier (`SSL_CTX_set_cert_verify_callback`) that runs no `X509_verify_cert`
+  on the handshake's context, a verification that failed or stopped before the check finished, a
+  broken store, and a serialized session (a ticket included) all keep `mgt_checked` 0 and take a
+  full handshake. Before 0007 an application verifier that left the verify result `X509_V_OK`
+  counted as checked; now it does not. A new generation still refuses resumption until restart,
+  and scoped rules still require a full handshake. CONSUMER.md: "Resuming a TLS session is a
+  verification". `tests/trust-consumer-test.sh` resumes an unverified session under a global deny
+  that does not match it, client and server (`unverified`, `server-unverified`); refuses it after
+  the deny list changed (`unverified-changed`, `server-unverified-changed`); and takes a full
+  handshake behind an application verifier (`unverified-app`, `server-unverified-app`), at TLS 1.2
+  and 1.3.
   **Upward:** none; the trust is ours.

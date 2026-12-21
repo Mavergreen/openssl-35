@@ -13,6 +13,8 @@ static const char *mode;
 /* server-changed: this program and its TLS version, to run resume-client */
 static const char *self, *version_arg;
 static X509 *substitute;
+/* The client's verify result a completed handshake must report (denied-import aside). */
+static long expect_verify = X509_V_OK;
 /* permissive-depth: the exact words its refusal must carry */
 static char expect_text[256];
 
@@ -111,7 +113,8 @@ static int refused_as_expected(SSL *ssl)
         return v == X509_V_ERR_UNSPECIFIED && !mentions_ca_certs();
     if (expect_text[0] != '\0')
         return v == X509_V_ERR_CERT_REJECTED && names_refusal(expect_text);
-    if (strcmp(mode, "changed") == 0 || strcmp(mode, "server-changed") == 0)
+    if (strcmp(mode, "changed") == 0 || strcmp(mode, "server-changed") == 0
+        || strcmp(mode, "unverified-changed") == 0 || strcmp(mode, "server-unverified-changed") == 0)
         return names_refusal(CHANGED);
     if (strncmp(mode, "broken", 6) == 0)
         return SSL_get_verify_result(ssl) == X509_V_ERR_UNSPECIFIED && names_refusal(BROKEN);
@@ -204,7 +207,7 @@ static int connect_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session,
     /* Read past any TLS 1.3 NewSessionTicket messages. */
     if (i == 32 || denied || SSL_session_reused(c) != reused
         || SSL_get_verify_result(c) != (strcmp(mode, "denied-import") == 0
-                ? X509_V_ERR_CERT_REJECTED : X509_V_OK)
+                ? X509_V_ERR_CERT_REJECTED : expect_verify)
         || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
         goto end;
     if (*session == NULL) {
@@ -289,9 +292,17 @@ static int server_changed(SSL_CTX *client, SSL_CTX *server, const char *cert, co
     int sv[2] = { -1, -1 }, i, len = 0, ok = 0, status;
     pid_t pid = -1;
 
-    SSL_CTX_set_verify(server, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    int unverified = strcmp(mode, "server-unverified-changed") == 0;
+
+    SSL_CTX_set_verify(server, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+        unverified ? let_pass : NULL);
     SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
-    if (!SSL_CTX_load_verify_locations(server, cert, NULL)
+    /* server-unverified-changed: the client's certificate accepted, not verified, kept in the cache */
+    if (unverified) {
+        SSL_CTX_set_cert_store(server, X509_STORE_new());
+        SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
+    }
+    if ((!unverified && !SSL_CTX_load_verify_locations(server, cert, NULL))
         || !SSL_CTX_set_session_id_context(server, (const unsigned char *)"t", 1)
         || !SSL_CTX_use_certificate_file(client, cert, SSL_FILETYPE_PEM)
         || !SSL_CTX_use_PrivateKey_file(client, key, SSL_FILETYPE_PEM)
@@ -306,7 +317,8 @@ static int server_changed(SSL_CTX *client, SSL_CTX *server, const char *cert, co
         if (!step(c) || !step(s))
             goto end;
     /* The first handshake finishes with the client's certificate verified, its session kept. */
-    if (i == 32 || SSL_get_verify_result(s) != X509_V_OK
+    if (i == 32
+        || SSL_get_verify_result(s) != (unverified ? X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT : X509_V_OK)
         || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1
         || (session = SSL_get1_session(c)) == NULL || !SSL_SESSION_is_resumable(session))
         goto end;
@@ -354,6 +366,73 @@ static int server_changed(SSL_CTX *client, SSL_CTX *server, const char *cert, co
     return ok;
 }
 
+/*
+ * The server's side of resuming a client certificate it accepted without verifying it (self-signed,
+ * nothing trusted, a callback that lets every error pass): server-unverified resumes, as upstream
+ * does, under global rules that deny nothing here; server-unverified-app, whose server uses an
+ * application certificate verifier, takes a full handshake. The session stays in the server's cache
+ * (SSL_OP_NO_TICKET): a ticket is a serialized session, which needs a fresh chain.
+ */
+static int server_resume(SSL_CTX *client, SSL_CTX *server, const char *cert, const char *key,
+    int app)
+{
+    SSL_SESSION *session = NULL;
+    SSL *c = NULL, *s = NULL;
+    int round, i, ok = 0;
+    char byte;
+
+    SSL_CTX_set_verify(server, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, let_pass);
+    SSL_CTX_set_cert_store(server, X509_STORE_new());
+    if (app)
+        SSL_CTX_set_cert_verify_callback(server, accept_all, NULL);
+    SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
+    SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    if (!SSL_CTX_set_session_id_context(server, (const unsigned char *)"t", 1)
+        || !SSL_CTX_use_certificate_file(client, cert, SSL_FILETYPE_PEM)
+        || !SSL_CTX_use_PrivateKey_file(client, key, SSL_FILETYPE_PEM))
+        goto end;
+    for (round = 0; round < 2; round++) {
+        BIO *a = NULL, *b = NULL;
+
+        if ((c = SSL_new(client)) == NULL || (s = SSL_new(server)) == NULL
+            || !BIO_new_bio_pair(&a, 0, &b, 0)
+            || (session != NULL && !SSL_set_session(c, session)))
+            goto end;
+        SSL_set_bio(c, a, a);
+        SSL_set_bio(s, b, b);
+        SSL_set_connect_state(c);
+        SSL_set_accept_state(s);
+        for (i = 0; i < 32 && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++)
+            if (!step(c) || !step(s))
+                goto end;
+        if (i == 32
+            || SSL_get_verify_result(s) != (app ? X509_V_OK : X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT)
+            || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
+            goto end;
+        if (round == 1) {
+            ok = SSL_session_reused(s) == !app;
+            break;
+        }
+        if ((session = SSL_get1_session(c)) == NULL || !SSL_SESSION_is_resumable(session))
+            goto end;
+        SSL_shutdown(c);
+        SSL_shutdown(s);
+        SSL_free(c);
+        SSL_free(s);
+        c = s = NULL;
+    }
+ end:
+    if (!ok) {
+        fprintf(stderr, "%s: server verify %ld, reused %d\n", mode,
+            s ? SSL_get_verify_result(s) : -1L, s ? SSL_session_reused(s) : -1);
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_SESSION_free(session);
+    SSL_free(c);
+    SSL_free(s);
+    return ok;
+}
+
 /* resume-client: offer the session HEX (DER) over the socket FD, checking no certificate. */
 static int resume_client(SSL_CTX *client, const char *fd, const char *hex)
 {
@@ -389,7 +468,7 @@ int main(int argc, char **argv)
     SSL_CTX *client = SSL_CTX_new(TLS_client_method());
     SSL_CTX *server = SSL_CTX_new(TLS_server_method());
     SSL_SESSION *session = NULL;
-    int version, control, ok, ordinary, full;
+    int version, control, ok, ordinary, full, unverified, app;
 
     if ((argc < 5 || argc > 7) || client == NULL || server == NULL)
         return 2;
@@ -402,6 +481,14 @@ int main(int argc, char **argv)
     full = strcmp(mode, "import") == 0 || strcmp(mode, "pin-import") == 0;
     control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0
         || strcmp(mode, "clean-import") == 0;
+    /*
+     * spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session whose chain
+     * ca-certs checked in this process, and denied nothing in, resumes under the same deny list even
+     * when the application accepted it unverified (node's rejectUnauthorized: false): unverified, and
+     * unverified-changed after a new deny list. unverified-app's application verifier ran no check.
+     */
+    unverified = strcmp(mode, "unverified") == 0 || strcmp(mode, "unverified-changed") == 0;
+    app = strcmp(mode, "unverified-app") == 0;
     SSL_CTX_set_verify(client, SSL_VERIFY_PEER, NULL);
     if (strcmp(mode, "rewrite") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
@@ -430,13 +517,28 @@ int main(int argc, char **argv)
         || !SSL_CTX_use_certificate_chain_file(server, argv[3])
         || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
         return 2;
+    if (unverified || app) {
+        SSL_CTX_set_verify(client, SSL_VERIFY_PEER, let_pass);
+        SSL_CTX_set_cert_store(client, X509_STORE_new());
+        if (app)
+            SSL_CTX_set_cert_verify_callback(client, accept_all, NULL);
+        else
+            expect_verify = X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
+    }
+    if (strcmp(mode, "server-unverified") == 0 || strcmp(mode, "server-unverified-app") == 0) {
+        ok = server_resume(client, server, argv[3], argv[4],
+            strcmp(mode, "server-unverified-app") == 0);
+        SSL_CTX_free(client);
+        SSL_CTX_free(server);
+        return !ok;
+    }
     if (strcmp(mode, "resume-client") == 0) {
         ok = argc == 7 && resume_client(client, argv[5], argv[6]);
         SSL_CTX_free(client);
         SSL_CTX_free(server);
         return !ok;
     }
-    if (strcmp(mode, "server-changed") == 0) {
+    if (strcmp(mode, "server-changed") == 0 || strcmp(mode, "server-unverified-changed") == 0) {
         if (argc != 7)
             return 2;
         ok = server_changed(client, server, argv[3], argv[4], argv[5], argv[6]);
@@ -491,8 +593,10 @@ int main(int argc, char **argv)
     if (ok && argc == 7)
         ok = unlink(argv[5]) == 0 && symlink(argv[6], argv[5]) == 0;
     ok = ok && connect_pair(client, server, &session,
-            control ? "allowed.test" : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
-            !control && !full, control);
+            control || unverified || app ? "allowed.test"
+                : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
+            strcmp(mode, "unverified-changed") == 0 || (!control && !full && !unverified && !app),
+            control || strcmp(mode, "unverified") == 0);
     SSL_SESSION_free(session);
     SSL_CTX_free(client);
     SSL_CTX_free(server);

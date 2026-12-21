@@ -1,0 +1,1 @@
+A program that accepts a certificate it could not verify, as node can, resumes its TLS sessions again when ca-certs denies nothing in them.
