@@ -12,7 +12,20 @@
      ctx->error = X509_V_ERR_UNSPECIFIED;
      /*
       * openssl-35: this is the first error queued, ahead of the TLS refusal, and a program may report
-@@ -2787,6 +2790,7 @@
+@@ -319,6 +322,12 @@
+          */
+         int veto = check_mavergreen_deny(ctx);
+ 
++        /*
++         * openssl-35: an internal error (ok < 0) may have stopped the build anywhere, so this check
++         * is no evidence for a resumption (0007), even under a verifier that ignores the error.
++         */
++        if (ok < 0)
++            ctx->mgt_clean = 0;
+         return veto <= 0 ? veto : ok;
+     }
+     if ((ok = check_mavergreen_deny(ctx)) <= 0
+@@ -2787,6 +2796,7 @@
      ctx->store = store;
      ctx->mgt_sni = NULL;
      ctx->mgt_denied = 0;

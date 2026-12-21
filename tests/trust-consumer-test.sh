@@ -234,10 +234,10 @@ for version in 1.2 1.3; do
   # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- under global rules that
   #       deny nothing here, a session accepted unverified (self-signed, a callback that lets every
   #       error pass, as node's) resumes, client and server, as does one an application verifier
-  #       passed clean; one an application verifier passed with an error, and no ca-certs check,
-  #       takes a full handshake.
-  for mode in unverified unverified-app unverified-app-error server-unverified server-unverified-app \
-    server-unverified-app-error; do
+  #       passed clean; one an application verifier passed with an error, and no ca-certs check
+  #       or one stopped by an internal error, takes a full handshake.
+  for mode in unverified unverified-app unverified-app-error unverified-app-internal server-unverified \
+    server-unverified-app server-unverified-app-error; do
     "$W/tls" "$version" "$mode" "$W/cert" "$W/key" || fail "TLS $version $mode: wrong resumption"
     echo "ok: TLS $version $mode: resumption as upstream's unless ca-certs could not check"
   done

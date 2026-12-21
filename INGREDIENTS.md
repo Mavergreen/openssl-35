@@ -129,7 +129,9 @@ This reader also supports format 3 for hostname-specific denials.
   verified client or a server checking a cached client certificate can resume a session checked
   in this process (0007 says what counts as checked). A serialized session loses that marker and needs a fresh chain. Under global
   rules, a client using `SSL_VERIFY_NONE` with an ordinary verification callback rechecks the cached
-  leaf before resuming. An application certificate verifier still needs the full chain.
+  leaf before resuming. A serialized session behind an application certificate verifier is not
+  rechecked by its leaf: it still needs the full chain. Within this process, 0007 says when a
+  session behind one may resume.
   A new generation with a different format or deny file blocks attempted resumption until restart.
   Ordinary full handshakes still use the process snapshot.
   `by_store.c` needs no hook: 3.5 has no default store URI.
@@ -226,13 +228,17 @@ This reader also supports format 3 for hostname-specific denials.
   global deny list, unlike upstream, and node's own resumption tests failed (nodejs-24#38). Since
   0006 a deny aborts the handshake under any callback, so a session whose chain ca-certs checked,
   denying nothing, is as safe to resume. `check_mavergreen_deny` records that on the store context
-  (`mgt_clean`) when it finishes; `ssl_cert.c` copies it to the connection (`mgt_chain_checked`)
-  only for a certificate chain whose `X509_verify_cert` on that context returned success; the
-  client and the server set the session's `mgt_checked` to 0002's condition (`X509_V_OK`) or that.
-  The widening adds nothing for a raw public key, an application verifier
-  (`SSL_CTX_set_cert_verify_callback`) that runs no `X509_verify_cert` on the handshake's context
-  (it still counts, as before, when it leaves `X509_V_OK`), a verification that failed or stopped
-  before the check finished, or a broken store; a serialized session (a ticket included) still
+  (`mgt_clean`) when it finishes, over whatever chain was built, a partial one included: that is
+  safe, as a full handshake builds the same chain and stops at the same place. An internal error
+  in the chain build (`build_chain` < 0) may stop it anywhere, so it clears `mgt_clean`.
+  `ssl_cert.c` copies the flag to the connection (`mgt_chain_checked`) for a certificate chain
+  when the connection's verify result `i` is success: `X509_verify_cert`'s, or an application
+  verifier's return (which may run `X509_verify_cert` on that context, or not). The client and the
+  server set the session's `mgt_checked` to 0002's condition (`X509_V_OK`) or that. The widening
+  adds nothing for a raw public key, an application verifier (`SSL_CTX_set_cert_verify_callback`)
+  that runs no `X509_verify_cert` on the handshake's context (it still counts, as before, when it
+  leaves `X509_V_OK`), a verification that failed, stopped before the check finished, or stopped
+  on an internal error, or a broken store; a serialized session (a ticket included) still
   needs a full handshake, a new generation still refuses resumption until restart, and scoped rules
   still require a full handshake. CONSUMER.md: "Resuming a TLS session is a verification".
   `tests/trust-consumer-test.sh` resumes an unverified session under a global deny that does not
@@ -240,5 +246,6 @@ This reader also supports format 3 for hostname-specific denials.
   changed (`unverified-changed`, `server-unverified-changed`); resumes behind an application
   verifier that leaves `X509_V_OK` (`unverified-app`, `server-unverified-app`), and takes a full
   handshake behind one that leaves an error and runs no check (`unverified-app-error`,
-  `server-unverified-app-error`), at TLS 1.2 and 1.3.
+  `server-unverified-app-error`), or that ignores a chain build stopped by an internal error (a
+  store whose issuer lookup fails; `unverified-app-internal`, client side), at TLS 1.2 and 1.3.
   **Upward:** none; the trust is ours.

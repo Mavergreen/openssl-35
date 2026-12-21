@@ -39,6 +39,30 @@ static int rewrite_name(int ok, X509_STORE_CTX *ctx)
     return X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(ctx), "allowed.test", 0);
 }
 
+/*
+ * unverified-app-internal: a store whose issuer lookup fails with an internal error, so that the
+ * chain build stops (build_chain < 0), and an application verifier that runs X509_verify_cert,
+ * ignores that failure and accepts with an error. internal_error records that the build did fail.
+ */
+static int internal_error;
+
+static int fail_issuer(X509 **issuer, X509_STORE_CTX *ctx, X509 *x)
+{
+    (void)ctx;
+    (void)x;
+    *issuer = NULL;
+    return -1;
+}
+
+static int accept_after_internal_error(X509_STORE_CTX *ctx, void *arg)
+{
+    (void)arg;
+    if (X509_verify_cert(ctx) < 0)
+        internal_error = 1;
+    X509_STORE_CTX_set_error(ctx, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
+    return 1;
+}
+
 /* An application verifier that runs no X509_verify_cert, and reports the leaf self-signed. */
 static int accept_with_error(X509_STORE_CTX *ctx, void *arg)
 {
@@ -497,10 +521,12 @@ int main(int argc, char **argv)
      * when the application accepted it unverified (node's rejectUnauthorized: false): unverified, but
      * not unverified-changed, after a new deny list. An application verifier (no ca-certs check)
      * resumes on a clean result, as before 0007 (unverified-app), not on an error
-     * (unverified-app-error).
+     * (unverified-app-error), nor after a chain build stopped by an internal error, whose ca-certs
+     * check is no evidence (unverified-app-internal).
      */
     unverified = strcmp(mode, "unverified") == 0 || strcmp(mode, "unverified-changed") == 0;
-    app = strcmp(mode, "unverified-app") == 0 ? 1 : strcmp(mode, "unverified-app-error") == 0 ? 2 : 0;
+    app = strcmp(mode, "unverified-app") == 0 ? 1 : strcmp(mode, "unverified-app-error") == 0 ? 2
+        : strcmp(mode, "unverified-app-internal") == 0 ? 3 : 0;
     SSL_CTX_set_verify(client, SSL_VERIFY_PEER, NULL);
     if (strcmp(mode, "rewrite") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
@@ -533,7 +559,10 @@ int main(int argc, char **argv)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, let_pass);
         SSL_CTX_set_cert_store(client, X509_STORE_new());
         if (app)
-            SSL_CTX_set_cert_verify_callback(client, app == 1 ? accept_all : accept_with_error, NULL);
+            SSL_CTX_set_cert_verify_callback(client, app == 1 ? accept_all
+                    : app == 2 ? accept_with_error : accept_after_internal_error, NULL);
+        if (app == 3)
+            X509_STORE_set_get_issuer(SSL_CTX_get_cert_store(client), fail_issuer);
         if (app != 1)
             expect_verify = X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
     }
@@ -606,6 +635,10 @@ int main(int argc, char **argv)
     }
     if (ok && argc == 7)
         ok = unlink(argv[5]) == 0 && symlink(argv[6], argv[5]) == 0;
+    if (app == 3 && !internal_error) {
+        fprintf(stderr, "unverified-app-internal: the chain build did not fail internally\n");
+        ok = 0;
+    }
     ok = ok && connect_pair(client, server, &session,
             control || unverified || app ? "allowed.test"
                 : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
