@@ -201,10 +201,10 @@ This reader also supports format 3 for hostname-specific denials.
   never for another `X509_V_ERR_UNSPECIFIED`; a refused resumption, client or server, carries `ca-certs trust changed since
   this process read it: restart the program to use it`. `SSL_get_verify_result` still reads
   `X509_V_ERR_CERT_REJECTED` or `X509_V_ERR_UNSPECIFIED`, and the alerts are unchanged. A rejection
-  ca-certs did not make is unchanged. The broken store's own X509 error, queued ahead of the TLS
-  refusal, carries the same words: a program may report only the first queued error, and node does
-  (nodejs-24#38). And where ca-certs refuses a peer's chain, the errors the verification queued
-  before it (upstream's own, such as `ASN1_item_verify_ctx`'s on a signature that does not verify,
+  ca-certs did not make is unchanged. The broken store's own X509 error carries the same words, for a
+  direct `X509_verify_cert` caller, whose first queued error it is: a program may report only the
+  first queued error, and node does (nodejs-24#38); over TLS it is dropped with the rest, below.
+  Where ca-certs refuses a peer's chain, the errors the verification queued before the refusal (upstream's own, such as `ASN1_item_verify_ctx`'s on a signature that does not verify,
   which the callback let pass) are dropped, so the refusal is the only error queued; a refusal
   ca-certs did not make keeps them, as upstream. These are all the aborts 0001-0005 add (`statem_clnt.c` twice,
   `statem_srvr.c` through `ssl_cert.c`, `ssl_sess.c`). CONSUMER.md 3 and 5: "the refusal reads
@@ -214,7 +214,8 @@ This reader also supports format 3 for hostname-specific denials.
   host-scoped deny; an untrusted leaf, and an application's own `X509_V_ERR_UNSPECIFIED` on a sound
   store, carry none of these words. Every refusal's first queued error must carry its words too,
   at TLS 1.2 and 1.3, the server's refused resumption included (its client a fresh process, which
-  reads the new generation as its first, so only the server can refuse), and a deny behind a
-  signature that does not verify (CONSUMER.md row 066's shape), client and server, is refused as
-  denied with nothing queued ahead of it.
+  reads the new generation as its first, so only the server can refuse), and a denied intermediate
+  behind a leaf's bad signature, standing in for CONSUMER.md row 066 (whose intermediate's own
+  signature is not checked here, being a trust anchor), client and server, is refused as denied
+  with nothing queued ahead of it, once a direct verification shows upstream queues its error first.
   **Upward:** none; the trust is ours.

@@ -119,10 +119,12 @@ static int refused_as_expected(SSL *ssl)
 }
 
 /*
- * badsig modes: flip the last byte of a certificate's signature, so that upstream's own check of it
- * fails and queues an error (ASN1_item_verify_ctx's EVP lib) ahead of ca-certs' refusal.
- * spec: ca-certs CONSUMER.md, row 066 -- an intermediate whose signature does not verify, and that
- *       is denied, is refused as denied under node's callback.
+ * badsig modes: flip the last byte of the leaf's signature, so that upstream's own check of it
+ * fails and queues an error (ASN1_item_verify_ctx's EVP lib) ahead of ca-certs' refusal of the
+ * denied intermediate. A leaf's bad signature stands in for an intermediate's: the intermediate is a
+ * trust anchor here, whose own signature is not checked.
+ * spec: ca-certs CONSUMER.md, row 066 -- a denied intermediate whose signature does not verify is
+ *       refused as denied under node's callback.
  */
 static int corrupt_signature(X509 *x)
 {
@@ -135,6 +137,32 @@ static int corrupt_signature(X509 *x)
         return 0;
     ((ASN1_BIT_STRING *)sig)->data[sig->length - 1] ^= 1;
     return 1;
+}
+
+/*
+ * badsig modes' precondition, so that they cannot pass vacuously: verified directly under a callback
+ * that lets every error pass, LEAF's chain in STORE queues upstream's own error (EVP or ASN1) first.
+ */
+static int upstream_queues_first(X509_STORE *store, X509 *leaf)
+{
+    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+    unsigned long e;
+    int ok = 0;
+
+    ERR_clear_error();
+    if (ctx != NULL && X509_STORE_CTX_init(ctx, store, leaf, NULL)) {
+        X509_STORE_CTX_set_verify_cb(ctx, let_pass);
+        X509_verify_cert(ctx);
+        e = ERR_peek_error();
+        ok = ERR_GET_LIB(e) == ERR_LIB_EVP || ERR_GET_LIB(e) == ERR_LIB_ASN1;
+    }
+    X509_STORE_CTX_free(ctx);
+    if (!ok) {
+        fprintf(stderr, "badsig: upstream queued no error of its own first\n");
+        ERR_print_errors_fp(stderr);
+    }
+    ERR_clear_error();
+    return ok;
 }
 
 static int step(SSL *ssl)
@@ -217,7 +245,9 @@ static int client_cert(SSL_CTX *client, SSL_CTX *server, const char *cert, const
         || !BIO_new_bio_pair(&a, 0, &b, 0)
         || !SSL_use_certificate_file(c, cert, SSL_FILETYPE_PEM)
         || !SSL_use_PrivateKey_file(c, key, SSL_FILETYPE_PEM)
-        || (strcmp(mode, "badsig-client-cert") == 0 && !corrupt_signature(SSL_get_certificate(c))))
+        || (strcmp(mode, "badsig-client-cert") == 0
+            && (!corrupt_signature(SSL_get_certificate(c))
+                || !upstream_queues_first(SSL_CTX_get_cert_store(server), SSL_get_certificate(c)))))
         goto end;
     SSL_set_bio(c, a, a);
     SSL_set_bio(s, b, b);
@@ -430,7 +460,10 @@ int main(int argc, char **argv)
             SSL_CTX_set_cert_store(client, X509_STORE_new());
         if (strcmp(mode, "app-unspecified") == 0)
             SSL_CTX_set_cert_verify_callback(client, fail_unspecified, NULL);
-        if (strcmp(mode, "badsig") == 0 && !corrupt_signature(SSL_CTX_get0_certificate(server)))
+        if (strcmp(mode, "badsig") == 0
+            && (!corrupt_signature(SSL_CTX_get0_certificate(server))
+                || !upstream_queues_first(SSL_CTX_get_cert_store(client),
+                    SSL_CTX_get0_certificate(server))))
             return 2;
         ok = strcmp(mode, "client-cert") != 0 && strcmp(mode, "broken-client-cert") != 0
             && strcmp(mode, "badsig-client-cert") != 0

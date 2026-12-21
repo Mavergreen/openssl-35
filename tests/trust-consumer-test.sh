@@ -265,7 +265,8 @@ for version in 1.2 1.3; do
   "$W/tls" "$version" permissive-depth "$W/chain" "$W/lkey" "$ihash" \
     || fail "TLS $version permissive callback: a denied intermediate is not refused as denied at depth 1"
   echo "ok: TLS $version a denied intermediate is refused as denied, naming depth 1 and its sha256"
-  # spec: ca-certs CONSUMER.md, row 066 -- upstream's own error, queued first, does not hide the deny.
+  # spec: ca-certs CONSUMER.md, row 066 -- upstream's own error, queued first, does not hide the deny
+  #       (a leaf's bad signature standing in for 066's intermediate's).
   for mode in badsig badsig-client-cert; do
     "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$ihash" \
       || fail "TLS $version $mode: a deny behind a signature that does not verify is not refused as denied"
