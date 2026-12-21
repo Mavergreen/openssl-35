@@ -1,0 +1,1 @@
+A program that saves its TLS sessions and hands them back, as node does, resumes them again once their certificates pass ca-certs' current deny list.

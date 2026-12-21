@@ -127,11 +127,11 @@ This reader also supports format 3 for hostname-specific denials.
   ignoring one final dot. With no identity a matching digest still vetoes the chain.
   A broken store or any scoped rule requires a full handshake. With only global rules, a
   verified client or a server checking a cached client certificate can resume a session checked
-  in this process (0007 says what counts as checked). A serialized session loses that marker and needs a fresh chain. Under global
-  rules, a client using `SSL_VERIFY_NONE` with an ordinary verification callback rechecks the cached
-  leaf before resuming. A serialized session behind an application certificate verifier is not
-  rechecked by its leaf: it still needs the full chain. Within this process, 0007 says when a
-  session behind one may resume.
+  in this process (0007 says what counts as checked). A serialized session loses that marker. It
+  resumes only by the identities 0008 records in it, re-checked against the deny list held now,
+  and with none it needs a fresh chain. Under global rules, a client using `SSL_VERIFY_NONE` with an
+  ordinary verification callback rechecks the cached leaf before resuming. Behind an application
+  certificate verifier, 0007 says when a session may resume, and 0008 when a serialized one may.
   A new generation with a different format or deny file blocks attempted resumption until restart.
   Ordinary full handshakes still use the process snapshot.
   `by_store.c` needs no hook: 3.5 has no default store URI.
@@ -238,8 +238,8 @@ This reader also supports format 3 for hostname-specific denials.
   adds nothing for a raw public key, an application verifier (`SSL_CTX_set_cert_verify_callback`)
   that runs no `X509_verify_cert` on the handshake's context (it still counts, as before, when it
   leaves `X509_V_OK`), a verification that failed, stopped before the check finished, or stopped
-  on an internal error, or a broken store; a serialized session (a ticket included) still
-  needs a full handshake, a new generation still refuses resumption until restart, and scoped rules
+  on an internal error, or a broken store; a serialized session (a ticket included) resumes only
+  through 0008, a new generation still refuses resumption until restart, and scoped rules
   still require a full handshake. CONSUMER.md: "Resuming a TLS session is a verification".
   `tests/trust-consumer-test.sh` resumes an unverified session under a global deny that does not
   match it, client and server (`unverified`, `server-unverified`); refuses it after the deny list
@@ -248,4 +248,38 @@ This reader also supports format 3 for hostname-specific denials.
   handshake behind one that leaves an error and runs no check (`unverified-app-error`,
   `server-unverified-app-error`), or that ignores a chain build stopped by an internal error (a
   store whose issuer lookup fails; `unverified-app-internal`, client side), at TLS 1.2 and 1.3.
+  **Upward:** none; the trust is ours.
+- **`0008-mavergreen-trust-resume-digests.patch`** (`ssl/`, `crypto/x509/`, every platform) lets a
+  serialized session resume once its chain is re-checked. 0007's marker lives only in the process,
+  and `d2i_SSL_SESSION` clears it, so a session that left as bytes (`i2d_SSL_SESSION`, then `d2i` and
+  `SSL_set_session`: node's whole session API, and every server ticket) took a full handshake under
+  any global deny list, unlike upstream; 16 of node's resumption tests failed (nodejs-24#38). Where a
+  verification ends with the session counted as checked (0002's `X509_V_OK` or 0007's
+  `mgt_chain_checked`) and a peer certificate, the session keeps the identities of every
+  certificate `ossl_x509_mavergreen_tls_check` checked (the leaf, then the chain the store context
+  holds), with the keys a global rule matches (`mgt_denied`): sha256, sha1 and tbs-sha256. Nothing is
+  kept otherwise. They are serialized as an optional field, `[100] EXPLICIT OCTET STRING`, after
+  upstream 3.5's `[0]` to `[20]`: a format byte, 84 bytes per certificate, then their SHA-256. On
+  resuming, client or server, a session without 0007's marker that carries them resumes when the
+  store is sound, no scoped rule exists (scoped rules still need a full handshake), and no global
+  rule now matches any of them. Otherwise it takes a full handshake, which refuses a denied chain.
+  `d2i_SSL_SESSION` drops the field when its format, length or SHA-256 is wrong, so damaged bytes
+  read as none. A decoder without the field refuses the whole session: stock OpenSSL 3.5.5 and
+  openssl35 3.5.10-mavericks.20, measured, fail `d2i_SSL_SESSION` with `wrong tag`. node then sets
+  no session (`TLSWrap::SetSession`), and a server's undecodable ticket counts as none, so either
+  way that is a full handshake. The identities are no more to be trusted than the peer certificate
+  the session already holds: a client's saved session is the application's own data, and a ticket is
+  encrypted and authenticated under the server's key. A patch of its own, not more of 0007: 0007 is
+  the in-process marker, and this is a session format, which an OpenSSL bump may reach on its own.
+  CONSUMER.md: "re-checks the session's peer chain against the deny list it holds now".
+  `tests/trust-consumer-test.sh`, at TLS 1.2 and 1.3, client and server, verified or not
+  (`serial-*`), saves a session and resumes it in a fresh process under the same deny list and
+  under one naming nothing in the chain. It refuses one whose intermediate a new list denies by
+  sha256, sha1 or tbs-sha256, or whose leaf is denied, and takes a full handshake under a scoped
+  rule. In one process it resumes through a server's external cache, and takes a full handshake
+  with the field stripped (as before 0008), truncated, changed, empty or in an unknown format. Bytes
+  cut inside the field do not decode. `import` and `pin-import` now resume, and a session that does
+  not count as checked still takes a full handshake as bytes (`-import`, `-ticket`).
+  `tests/session-tag-test.sh` fails if the upstream OpenSSL that `UPSTREAM_VERSION` names tags an
+  `SSL_SESSION_ASN1` field at or above `[100]`.
   **Upward:** none; the trust is ours.

@@ -1,0 +1,420 @@
+--- a/crypto/x509/x509_mavergreen_trust.c
++++ b/crypto/x509/x509_mavergreen_trust.c
+@@ -353,31 +353,50 @@
+     return ret;
+ }
+ 
+-/* 1 if ca-certs denies x, 0 if not (or ca-certs is not installed), -1 if that cannot be known. */
+-static int mgt_denied(X509_VERIFY_PARAM *param, const char *sni, X509 *x)
++/*
++ * x's identities as a global rule matches them: sha256 and sha1 always, tbs-sha256 when want_tbs.
++ * 1 when computed, else 0.
++ */
++static int mgt_identities(X509 *x, unsigned char *s256, unsigned char *s1, unsigned char *tbs,
++    int want_tbs)
+ {
+-    unsigned char s256[EVP_MAX_MD_SIZE], s1[EVP_MAX_MD_SIZE], tbs[EVP_MAX_MD_SIZE];
++    unsigned char md[EVP_MAX_MD_SIZE];
+     unsigned int n256 = 0, n1 = 0, ntbs = 0;
+-    int state = ossl_x509_mavergreen_trust_state();
+-    const char *host;
+-    int i, known = 0;
+ 
+-    if (state != OSSL_MGT_PRESENT)
+-        return state == OSSL_MGT_ABSENT ? 0 : -1;
+-    if (mgt_deny.count == 0)
++    if (!X509_digest(x, EVP_sha256(), md, &n256) || n256 != OSSL_MGT_SHA256_LEN)
+         return 0;
+-    if (!X509_digest(x, EVP_sha256(), s256, &n256) || n256 != OSSL_MGT_SHA256_LEN
+-        || !X509_digest(x, EVP_sha1(), s1, &n1) || n1 != OSSL_MGT_SHA1_LEN)
+-        return -1;
++    memcpy(s256, md, OSSL_MGT_SHA256_LEN);
++    if (!X509_digest(x, EVP_sha1(), md, &n1) || n1 != OSSL_MGT_SHA1_LEN)
++        return 0;
++    memcpy(s1, md, OSSL_MGT_SHA1_LEN);
+     /*
+      * tbs-sha256 is the SHA-256 of the tbsCertificate as the certificate's bytes hold it: the
+      * signed bytes, which no re-encoding of the certificate's outer layer or signature changes.
+      * The encoding cached when x was parsed is those bytes; i2d uses it while x is unmodified.
+      */
+-    if (mgt_deny.has_tbs
++    if (want_tbs
+         && (!ossl_asn1_item_digest_ex(ASN1_ITEM_rptr(X509_CINF), EVP_sha256(),
+-                &x->cert_info, tbs, &ntbs, x->libctx, x->propq)
++                &x->cert_info, md, &ntbs, x->libctx, x->propq)
+             || ntbs != OSSL_MGT_SHA256_LEN))
++        return 0;
++    if (want_tbs)
++        memcpy(tbs, md, OSSL_MGT_SHA256_LEN);
++    return 1;
++}
++
++/* 1 if ca-certs denies x, 0 if not (or ca-certs is not installed), -1 if that cannot be known. */
++static int mgt_denied(X509_VERIFY_PARAM *param, const char *sni, X509 *x)
++{
++    unsigned char s256[OSSL_MGT_SHA256_LEN], s1[OSSL_MGT_SHA1_LEN], tbs[OSSL_MGT_SHA256_LEN];
++    int state = ossl_x509_mavergreen_trust_state();
++    const char *host;
++    int i, known = 0;
++
++    if (state != OSSL_MGT_PRESENT)
++        return state == OSSL_MGT_ABSENT ? 0 : -1;
++    if (mgt_deny.count == 0)
++        return 0;
++    if (!mgt_identities(x, s256, s1, tbs, mgt_deny.has_tbs))
+         return -1;
+     /* Only caller-supplied identities count. A SAN shared by two hosts is not a request for both. */
+     if (mgt_deny.hosts != NULL && param != NULL) {
+@@ -410,11 +429,93 @@
+ }
+ 
+ /*
++ * openssl-35 (0008): the identities a serialized session carries, of each certificate in the
++ * chain ca-certs checked. A format byte (OSSL_MGT_IDS_FORMAT), then per certificate its sha256, sha1
++ * and tbs-sha256 (OSSL_MGT_ID_LEN bytes: the keys a global rule matches, mgt_denied), then the
++ * SHA-256 of all that, so that bytes damaged in an application's keeping read as no identities.
++ */
++#define OSSL_MGT_ID_LEN (2 * OSSL_MGT_SHA256_LEN + OSSL_MGT_SHA1_LEN)
++
++/*
++ * The identities of the certificates ossl_x509_mavergreen_tls_check checks after a verification
++ * (leaf, then the chain ctx holds), in *out, allocated. 1 when written, else 0 with *out NULL.
++ */
++int ossl_x509_mavergreen_session_ids(X509_STORE_CTX *ctx, X509 *leaf, unsigned char **out,
++    size_t *outlen)
++{
++    STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(ctx);
++    int i, n = sk_X509_num(chain), count = 0;
++    unsigned int nsum = 0;
++    unsigned char *buf, *p;
++    size_t len;
++
++    *out = NULL;
++    *outlen = 0;
++    if (leaf == NULL)
++        return 0;
++    len = 1 + (size_t)(1 + (n > 0 ? n : 0)) * OSSL_MGT_ID_LEN + OSSL_MGT_SHA256_LEN;
++    if ((buf = OPENSSL_malloc(len)) == NULL)
++        return 0;
++    buf[0] = OSSL_MGT_IDS_FORMAT;
++    p = buf + 1;
++    for (i = -1; i < (n > 0 ? n : 0); i++) {
++        X509 *x = i < 0 ? leaf : sk_X509_value(chain, i);
++
++        if (i >= 0 && x == leaf)
++            continue;
++        if (!mgt_identities(x, p, p + OSSL_MGT_SHA256_LEN,
++                p + OSSL_MGT_SHA256_LEN + OSSL_MGT_SHA1_LEN, 1)) {
++            OPENSSL_free(buf);
++            return 0;
++        }
++        p += OSSL_MGT_ID_LEN;
++        count++;
++    }
++    len = 1 + (size_t)count * OSSL_MGT_ID_LEN;
++    if (!EVP_Digest(buf, len, buf + len, &nsum, EVP_sha256(), NULL)
++        || nsum != OSSL_MGT_SHA256_LEN) {
++        OPENSSL_free(buf);
++        return 0;
++    }
++    *out = buf;
++    *outlen = len + OSSL_MGT_SHA256_LEN;
++    return 1;
++}
++
++/* 1 if p holds identities in OSSL_MGT_IDS_FORMAT, at least one, whose SHA-256 matches; else 0. */
++int ossl_x509_mavergreen_session_ids_ok(const unsigned char *p, size_t len)
++{
++    unsigned char md[EVP_MAX_MD_SIZE];
++    unsigned int n = 0;
++
++    if (p == NULL || len < 1 + OSSL_MGT_ID_LEN + OSSL_MGT_SHA256_LEN || p[0] != OSSL_MGT_IDS_FORMAT
++        || (len - 1 - OSSL_MGT_SHA256_LEN) % OSSL_MGT_ID_LEN != 0)
++        return 0;
++    len -= OSSL_MGT_SHA256_LEN;
++    return EVP_Digest(p, len, md, &n, EVP_sha256(), NULL) && n == OSSL_MGT_SHA256_LEN
++        && CRYPTO_memcmp(md, p + len, OSSL_MGT_SHA256_LEN) == 0;
++}
++
++/* 1 if a global rule denies any of the identities ids holds (session_ids_ok's), else 0. */
++static int mgt_ids_denied(const unsigned char *ids, size_t len)
++{
++    const unsigned char *p;
++
++    for (p = ids + 1; p + OSSL_MGT_ID_LEN + OSSL_MGT_SHA256_LEN <= ids + len; p += OSSL_MGT_ID_LEN)
++        if (ossl_mgt_deny_has(&mgt_deny, p, p + OSSL_MGT_SHA256_LEN,
++                p + OSSL_MGT_SHA256_LEN + OSSL_MGT_SHA1_LEN, NULL))
++            return 1;
++    return 0;
++}
++
++/*
+  * Return -1 if a new generation changed the deny policy: even a full handshake
+  * would use the old process snapshot. Identical recompilations are harmless.
+- * Otherwise 1 requests a fresh chain, 0 permits normal resumption.
++ * Otherwise 1 requests a fresh chain, 0 permits normal resumption. An unverified session's
++ * identities (ids, 0008's, from a serialized session) resume it when no global rule denies them.
+  */
+-int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin)
++int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin, const unsigned char *ids,
++    size_t ids_len)
+ {
+     int state = ossl_x509_mavergreen_trust_state();
+     char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32];
+@@ -444,8 +545,10 @@
+         if (!same)
+             return -1;
+     }
+-    if (mgt_deny.hosts != NULL || (unverified && mgt_deny.count != 0))
++    if (mgt_deny.hosts != NULL)
+         return 1;
++    if (unverified && mgt_deny.count != 0)
++        return ids == NULL || mgt_ids_denied(ids, ids_len);
+     /* Only global rules remain. Recheck a callback's cached leaf before reuse. */
+     return pin != NULL && mgt_denied(NULL, NULL, pin) != 0;
+ }
+--- a/include/crypto/x509.h
++++ b/include/crypto/x509.h
+@@ -408,7 +408,13 @@
+ int ossl_x509_mavergreen_trust_add_anchors(X509_STORE *store, OSSL_LIB_CTX *libctx,
+     const char *propq);
+ int ossl_x509_mavergreen_trust_denied(X509_STORE_CTX *ctx, X509 *x);
+-int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin);
++int ossl_x509_mavergreen_full_handshake(int unverified, X509 *pin, const unsigned char *ids,
++    size_t ids_len);
++/* openssl-35 (0008): the identities of a checked chain that a serialized session carries */
++# define OSSL_MGT_IDS_FORMAT 1
++int ossl_x509_mavergreen_session_ids(X509_STORE_CTX *ctx, X509 *leaf, unsigned char **out,
++    size_t *outlen);
++int ossl_x509_mavergreen_session_ids_ok(const unsigned char *p, size_t len);
+ int ossl_x509_mavergreen_refusal_text(X509_STORE_CTX *ctx, char *buf, size_t len);
+ /* openssl-35: the words a refused resumption carries when a new generation changed ca-certs' policy */
+ # define OSSL_MGT_CHANGED_TEXT \
+--- a/ssl/ssl_asn1.c
++++ b/ssl/ssl_asn1.c
+@@ -14,6 +14,7 @@
+ #include <openssl/asn1t.h>
+ #include <openssl/encoder.h>
+ #include <openssl/x509.h>
++#include "crypto/x509.h"
+ 
+ typedef struct {
+     uint32_t version;
+@@ -46,6 +47,7 @@
+     ASN1_OCTET_STRING *ticket_appdata;
+     uint32_t kex_group;
+     ASN1_OCTET_STRING *peer_rpk;
++    ASN1_OCTET_STRING *mgt_ids;
+ } SSL_SESSION_ASN1;
+ 
+ ASN1_SEQUENCE(SSL_SESSION_ASN1) = {
+@@ -78,7 +80,14 @@
+     ASN1_EXP_OPT_EMBED(SSL_SESSION_ASN1, tlsext_max_fragment_len_mode, ZUINT32, 17),
+     ASN1_EXP_OPT(SSL_SESSION_ASN1, ticket_appdata, ASN1_OCTET_STRING, 18),
+     ASN1_EXP_OPT_EMBED(SSL_SESSION_ASN1, kex_group, UINT32, 19),
+-    ASN1_EXP_OPT(SSL_SESSION_ASN1, peer_rpk, ASN1_OCTET_STRING, 20)
++    ASN1_EXP_OPT(SSL_SESSION_ASN1, peer_rpk, ASN1_OCTET_STRING, 20),
++    /*
++     * openssl-35 (0008): the identities of the chain ca-certs checked (ossl_x509_mavergreen_session_ids).
++     * Upstream 3.5's fields are untagged up to master_key, then tagged [0] to [20]; tests/session-tag-test.sh
++     * fails if an upstream release takes [100]. A decoder without this field refuses the whole
++     * session (SEQUENCE length mismatch); one with it reads damaged identities as none.
++     */
++    ASN1_EXP_OPT(SSL_SESSION_ASN1, mgt_ids, ASN1_OCTET_STRING, 100)
+ } static_ASN1_SEQUENCE_END(SSL_SESSION_ASN1)
+ 
+ IMPLEMENT_STATIC_ASN1_ENCODE_FUNCTIONS(SSL_SESSION_ASN1)
+@@ -129,6 +138,7 @@
+     ASN1_OCTET_STRING alpn_selected;
+     ASN1_OCTET_STRING ticket_appdata;
+     ASN1_OCTET_STRING peer_rpk;
++    ASN1_OCTET_STRING mgt_ids;
+ 
+     long l;
+     int ret;
+@@ -217,6 +227,11 @@
+         ssl_session_oinit(&as.ticket_appdata, &ticket_appdata,
+             in->ticket_appdata, in->ticket_appdata_len);
+ 
++    if (in->mgt_ids == NULL)
++        as.mgt_ids = NULL;
++    else
++        ssl_session_oinit(&as.mgt_ids, &mgt_ids, in->mgt_ids, in->mgt_ids_len);
++
+     ret = i2d_SSL_SESSION_ASN1(&as, pp);
+     OPENSSL_free(peer_rpk.data);
+     return ret;
+@@ -419,6 +434,17 @@
+         ret->ticket_appdata_len = 0;
+     }
+ 
++    /* 0008: identities that are not whole read as none: such a session takes a full handshake */
++    OPENSSL_free(ret->mgt_ids);
++    ret->mgt_ids = NULL;
++    ret->mgt_ids_len = 0;
++    if (as->mgt_ids != NULL && as->mgt_ids->length > 0
++        && ossl_x509_mavergreen_session_ids_ok(as->mgt_ids->data, (size_t)as->mgt_ids->length)) {
++        ret->mgt_ids = as->mgt_ids->data;
++        ret->mgt_ids_len = (size_t)as->mgt_ids->length;
++        as->mgt_ids->data = NULL;
++    }
++
+     M_ASN1_free_of(as, SSL_SESSION_ASN1);
+ 
+     if ((a != NULL) && (*a == NULL))
+--- a/ssl/ssl_cert.c
++++ b/ssl/ssl_cert.c
+@@ -532,6 +532,10 @@
+      * here, or a verification that failed or stopped before the check finished.
+      */
+     s->mgt_chain_checked = sk != NULL && i > 0 && ctx->mgt_clean && !ctx->mgt_denied;
++    /* 0008: what ossl_x509_mavergreen_tls_check checked, for the session to keep if it counts */
++    if (sk != NULL && i > 0
++        && !ossl_x509_mavergreen_session_ids(ctx, x, &s->mgt_ids, &s->mgt_ids_len))
++        ERR_clear_error();
+     if (!ossl_x509_mavergreen_refusal_text(ctx, s->mgt_refusal, sizeof(s->mgt_refusal)))
+         s->mgt_refusal[0] = '\0';
+     OSSL_STACK_OF_X509_free(s->verified_chain);
+@@ -568,6 +572,9 @@
+ {
+     s->mgt_refusal[0] = '\0';
+     s->mgt_chain_checked = 0;
++    OPENSSL_free(s->mgt_ids);
++    s->mgt_ids = NULL;
++    s->mgt_ids_len = 0;
+     return ssl_verify_internal(s, NULL, rpk);
+ }
+ 
+@@ -582,6 +589,9 @@
+ {
+     s->mgt_refusal[0] = '\0';
+     s->mgt_chain_checked = 0;
++    OPENSSL_free(s->mgt_ids);
++    s->mgt_ids = NULL;
++    s->mgt_ids_len = 0;
+     return ssl_verify_internal(s, sk, NULL);
+ }
+ 
+--- a/ssl/ssl_lib.c
++++ b/ssl/ssl_lib.c
+@@ -1512,6 +1512,7 @@
+     OPENSSL_free(s->server_cert_type);
+ 
+     OSSL_STACK_OF_X509_free(s->verified_chain);
++    OPENSSL_free(s->mgt_ids);
+ 
+     if (ssl->method != NULL)
+         ssl->method->ssl_deinit(ssl);
+--- a/ssl/ssl_local.h
++++ b/ssl/ssl_local.h
+@@ -507,6 +507,12 @@
+     int not_resumable;
+     /* Process-local evidence of a checked chain. Never serialized. */
+     int mgt_checked;
++    /*
++     * openssl-35 (0008): the identities of each certificate in the chain ca-certs checked, kept
++     * when mgt_checked was set, and serialized: what lets a serialized session resume.
++     */
++    unsigned char *mgt_ids;
++    size_t mgt_ids_len;
+     /* Peer raw public key, if available */
+     EVP_PKEY *peer_rpk;
+     /* This is the cert and type for the other end. */
+@@ -1588,6 +1594,9 @@
+      * X509_verify_cert built, and it denied nothing: what lets the session resume (mgt_checked)
+      */
+     int mgt_chain_checked;
++    /* openssl-35 (0008): the identities of the chain the last verification checked, or NULL */
++    unsigned char *mgt_ids;
++    size_t mgt_ids_len;
+     /*
+      * What we put in certificate_authorities extension for TLS 1.3
+      * (ClientHello and CertificateRequest) or just client cert requests for
+--- a/ssl/ssl_sess.c
++++ b/ssl/ssl_sess.c
+@@ -166,6 +166,7 @@
+     dest->peer = NULL;
+     dest->peer_rpk = NULL;
+     dest->ticket_appdata = NULL;
++    dest->mgt_ids = NULL;
+     memset(&dest->ex_data, 0, sizeof(dest->ex_data));
+ 
+     /* As the copy is not in the cache, we remove the associated pointers */
+@@ -260,6 +261,12 @@
+             goto err;
+     }
+ 
++    if (src->mgt_ids != NULL) {
++        dest->mgt_ids = OPENSSL_memdup(src->mgt_ids, src->mgt_ids_len);
++        if (dest->mgt_ids == NULL)
++            goto err;
++    }
++
+     return dest;
+ err:
+     SSL_SESSION_free(dest);
+@@ -640,7 +647,8 @@
+ 
+     /* A cached client certificate also needs a fresh check under a deny policy. */
+     if (ret->peer != NULL) {
+-        int mgt = ossl_x509_mavergreen_full_handshake(!ret->mgt_checked, NULL);
++        int mgt = ossl_x509_mavergreen_full_handshake(!ret->mgt_checked, NULL, ret->mgt_ids,
++            ret->mgt_ids_len);
+ 
+         if (mgt < 0) {
+             SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
+@@ -885,6 +893,7 @@
+ #endif
+     OPENSSL_free(ss->ext.alpn_selected);
+     OPENSSL_free(ss->ticket_appdata);
++    OPENSSL_free(ss->mgt_ids);
+     CRYPTO_FREE_REF(&ss->references);
+     OPENSSL_clear_free(ss, sizeof(*ss));
+ }
+--- a/ssl/statem/statem_clnt.c
++++ b/ssl/statem/statem_clnt.c
+@@ -1200,7 +1200,7 @@
+ 
+         mgt = ossl_x509_mavergreen_full_handshake(
+             (verified && !sess->mgt_checked) || (pin && sess->peer == NULL),
+-            pin ? sess->peer : NULL);
++            pin ? sess->peer : NULL, sess->mgt_ids, sess->mgt_ids_len);
+         if (mgt < 0) {
+             SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
+                 "%s", OSSL_MGT_CHANGED_TEXT);
+@@ -2201,6 +2201,16 @@
+     s->session->peer = x;
+     /* openssl-35: a clean verification, or ca-certs' own check of the chain (0007) */
+     s->session->mgt_checked = i > 0 && (s->verify_result == X509_V_OK || s->mgt_chain_checked);
++    /* 0008: a session that counts as checked keeps the checked chain's identities */
++    OPENSSL_free(s->session->mgt_ids);
++    s->session->mgt_ids = NULL;
++    s->session->mgt_ids_len = 0;
++    if (s->session->mgt_checked && s->session->peer != NULL) {
++        s->session->mgt_ids = s->mgt_ids;
++        s->session->mgt_ids_len = s->mgt_ids_len;
++        s->mgt_ids = NULL;
++        s->mgt_ids_len = 0;
++    }
+     s->session->verify_result = s->verify_result;
+     /* Ensure there is no RPK */
+     EVP_PKEY_free(s->session->peer_rpk);
+--- a/ssl/statem/statem_srvr.c
++++ b/ssl/statem/statem_srvr.c
+@@ -3855,6 +3855,16 @@
+     /* openssl-35: a clean verification, or ca-certs' own check of the chain (0007) */
+     s->session->mgt_checked = s->verify_result == X509_V_OK
+         || (s->session->peer != NULL && s->mgt_chain_checked);
++    /* 0008: a session that counts as checked keeps the checked chain's identities */
++    OPENSSL_free(s->session->mgt_ids);
++    s->session->mgt_ids = NULL;
++    s->session->mgt_ids_len = 0;
++    if (s->session->mgt_checked && s->session->peer != NULL) {
++        s->session->mgt_ids = s->mgt_ids;
++        s->session->mgt_ids_len = s->mgt_ids_len;
++        s->mgt_ids = NULL;
++        s->mgt_ids_len = 0;
++    }
+     s->session->verify_result = s->verify_result;
+ 
+     OSSL_STACK_OF_X509_free(s->session->peer_chain);

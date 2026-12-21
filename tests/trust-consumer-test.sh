@@ -43,6 +43,11 @@
 #              resumption after the policy changed with "ca-certs trust changed". A deny behind a
 #              signature that does not verify, whose upstream error is queued first, is still
 #              refused with only "denied by ca-certs" queued, client and server.
+#            - a session as bytes and back (node's session API, a server's ticket or external cache)
+#              resumes, client and server, verified or not, only once the identities it carries
+#              (0008) are re-checked against the deny list held now: in a fresh process, a denied
+#              intermediate or leaf is refused, and damaged or absent identities take a full
+#              handshake.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 fail() { echo "FAIL: $1"; exit 1; }
@@ -224,20 +229,31 @@ printf 'subjectAltName=DNS:allowed.test\n' > "$W/leaf.ext"
     -extfile "$W/leaf.ext" -out "$W/leaf"; } > "$W/log" 2>&1 || fail "cannot generate the chain fixture: $(cat "$W/log")"
 cat "$W/leaf" "$W/inter" > "$W/chain"
 ihash="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+lhash="$("$C/bin/openssl" x509 -in "$W/leaf" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+ihash1="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha1 -r | cut -d' ' -f1)"
+"$C/bin/openssl" x509 -in "$W/inter" -outform DER -out "$W/inter.der" 2> "$W/log" || fail "cannot read the intermediate: $(cat "$W/log")"
+tbs="$("$C/bin/openssl" asn1parse -inform DER -in "$W/inter.der" 2> "$W/log" | sed -n 's/^ *4:d=1 *hl= *\([0-9]*\) *l= *\([0-9]*\) *cons: *SEQUENCE.*/\1 \2/p')"
+[ -n "$tbs" ] || fail "cannot find the intermediate's tbsCertificate: $(cat "$W/log")"
+dd if="$W/inter.der" of="$W/itbs.der" bs=1 skip=4 count=$((${tbs% *} + ${tbs#* })) 2> /dev/null || fail "cannot cut the tbsCertificate"
+itbs="$("$C/bin/openssl" dgst -sha256 -r "$W/itbs.der" | cut -d' ' -f1)"
+[ ${#ihash1} = 40 ] && [ ${#itbs} = 64 ] || fail "no sha1 or tbs-sha256 for the intermediate"
 for version in 1.2 1.3; do
   echo 'mavergreen-trust 2' > "$STORE/format"
   echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$STORE/deny"
   "$W/tls" "$version" control "$W/cert" "$W/key" || fail "TLS $version cannot resume the control session"
-  "$W/tls" "$version" import "$W/cert" "$W/key" || fail "TLS $version imported session skipped a full handshake"
-  "$W/tls" "$version" pin-import "$W/cert" "$W/key" || fail "TLS $version imported pin skipped a full handshake"
+  "$W/tls" "$version" import "$W/cert" "$W/key" || fail "TLS $version a verified session, as bytes and back, did not resume"
+  "$W/tls" "$version" pin-import "$W/cert" "$W/key" || fail "TLS $version an application-verified session, as bytes and back, did not resume"
   "$W/tls" "$version" clean-import "$W/cert" "$W/key" || fail "TLS $version callback could not resume clean leaf"
   # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- under global rules that
   #       deny nothing here, a session accepted unverified (self-signed, a callback that lets every
   #       error pass, as node's) resumes, client and server, as does one an application verifier
   #       passed clean; one an application verifier passed with an error, and no ca-certs check
-  #       or one stopped by an internal error, takes a full handshake.
+  #       or one stopped by an internal error, takes a full handshake. As bytes and back (-import,
+  #       and a server's -ticket), each has the same outcome.
   for mode in unverified unverified-app unverified-app-error unverified-app-internal server-unverified \
-    server-unverified-app server-unverified-app-error; do
+    server-unverified-app server-unverified-app-error unverified-app-error-import \
+    unverified-app-internal-import server-unverified-ticket server-unverified-app-ticket \
+    server-unverified-app-error-ticket; do
     "$W/tls" "$version" "$mode" "$W/cert" "$W/key" || fail "TLS $version $mode: wrong resumption"
     echo "ok: TLS $version $mode: resumption as upstream's unless ca-certs could not check"
   done
@@ -274,6 +290,48 @@ for version in 1.2 1.3; do
   done
   "$W/tls" "$version" denied-import "$W/cert" "$W/key" || fail "TLS $version callback resumed denied leaf"
   echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session that leaves
+  #       the process as bytes (node's session API: i2d, then d2i and SSL_set_session) carries the
+  #       identity of each certificate ca-certs checked in the peer's chain. It resumes, client and
+  #       server, verified or not, in a fresh process under the same deny list or one naming nothing
+  #       in the chain; under one naming the intermediate by sha256, sha1 or tbs-sha256 it is
+  #       refused, as it is under a host-scoped rule. Bytes without those identities, or with them
+  #       cut short, changed, empty or in a format 0008 does not know, take a full handshake, or do
+  #       not decode.
+  base="$W/stores/$version-serial"
+  for s in "" -other -host -leaf -sha256 -sha1 -tbs-sha256; do
+    cp -R "$STORE" "$base$s"
+    echo 'mavergreen-trust 2' > "$base$s/format"
+  done
+  echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$base/deny"
+  echo "sha1 fedcba9876543210fedcba9876543210fedcba98" > "$base-other/deny"
+  echo 'mavergreen-trust 3' > "$base-host/format"
+  echo "host elsewhere.test sha1 fedcba9876543210fedcba9876543210fedcba98" > "$base-host/deny"
+  echo "sha256 $lhash" > "$base-leaf/deny"
+  echo "sha256 $ihash" > "$base-sha256/deny"
+  echo "sha1 $ihash1" > "$base-sha1/deny"
+  echo "tbs-sha256 $itbs" > "$base-tbs-sha256/deny"
+  for mode in serial-client serial-client-unverified serial-server serial-server-unverified; do
+    serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
+    ln -sfn "$base" "$W/ca-certs/var/trust/system/current"
+    serial save || fail "TLS $version $mode: no session to save"
+    serial resume || fail "TLS $version $mode: a session as bytes did not resume in a fresh process"
+    for phase in cache strip truncate flip version empty cut; do
+      serial "$phase" || fail "TLS $version $mode $phase: wrong outcome for a session as bytes"
+    done
+    ln -sfn "$base-other" "$W/ca-certs/var/trust/system/current"
+    serial resume || fail "TLS $version $mode: a session did not resume under a deny list naming nothing in its chain"
+    ln -sfn "$base-host" "$W/ca-certs/var/trust/system/current"
+    serial full || fail "TLS $version $mode: a session as bytes resumed under a host-scoped rule"
+    ln -sfn "$base-leaf" "$W/ca-certs/var/trust/system/current"
+    serial refuse-leaf || fail "TLS $version $mode: a session resumed with its leaf denied"
+    for key in sha256 sha1 tbs-sha256; do
+      ln -sfn "$base-$key" "$W/ca-certs/var/trust/system/current"
+      serial refuse || fail "TLS $version $mode: a session resumed with its intermediate denied by $key"
+    done
+    echo "ok: TLS $version $mode: a session as bytes resumes only after its chain is re-checked"
+  done
+  ln -sfn "$STORE" "$W/ca-certs/var/trust/system/current"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback
   #       that lets every error pass (node's TLS client): refused at once, SSL_get_verify_result is
   #       X509_V_ERR_CERT_REJECTED, and the error reads denied. Each case below sets its own store.

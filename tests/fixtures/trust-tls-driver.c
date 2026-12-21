@@ -404,11 +404,11 @@ static int server_changed(SSL_CTX *client, SSL_CTX *server, const char *cert, co
  * here: server-unverified resumes, as upstream does (ca-certs checked the chain); so does
  * server-unverified-app, whose application verifier leaves a clean result (APP 1); but
  * server-unverified-app-error's verifier runs no check and leaves an error (APP 2), so it takes a
- * full handshake. The session stays in the server's cache (SSL_OP_NO_TICKET): a ticket is a
- * serialized session, which needs a fresh chain.
+ * full handshake. The session stays in the server's cache (SSL_OP_NO_TICKET), or, with TICKETS
+ * (the -ticket modes), goes out as a ticket, a serialized session, with the same outcome (0008).
  */
 static int server_resume(SSL_CTX *client, SSL_CTX *server, const char *cert, const char *key,
-    int app)
+    int app, int tickets)
 {
     SSL_SESSION *session = NULL;
     SSL *c = NULL, *s = NULL;
@@ -419,7 +419,8 @@ static int server_resume(SSL_CTX *client, SSL_CTX *server, const char *cert, con
     SSL_CTX_set_cert_store(server, X509_STORE_new());
     if (app)
         SSL_CTX_set_cert_verify_callback(server, app == 1 ? accept_all : accept_with_error, NULL);
-    SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
+    if (!tickets)
+        SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
     SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
     if (!SSL_CTX_set_session_id_context(server, (const unsigned char *)"t", 1)
         || !SSL_CTX_use_certificate_file(client, cert, SSL_FILETYPE_PEM)
@@ -497,22 +498,372 @@ static int resume_client(SSL_CTX *client, const char *fd, const char *hex)
     return 1;
 }
 
+/*
+ * serial-*: a session that leaves the process as bytes and comes back, the way node's TLS API
+ * gives an application its session (i2d) and takes it back (d2i, then SSL_set_session).
+ * spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- the bytes carry the
+ * identity of each certificate ca-certs checked in the peer's chain (0008). A resumption re-checks
+ * those identities against the deny list the process holds now.
+ * serial-client and serial-client-unverified: the client verifies the server's CHAIN against ROOT,
+ * or, unverified, trusts nothing and runs a callback that lets every error pass (node's
+ * rejectUnauthorized: false). The client's session is the bytes.
+ * serial-server and serial-server-unverified: the server verifies the client's CHAIN the same way.
+ * The server's session is the bytes: a ticket in save and its fresh-process phases (the keys are
+ * the same in every process), or its external cache in the one-process phases (node's newSession
+ * and resumeSession events).
+ * PHASE: save writes the client's session to FILE. resume, full, refuse and refuse-leaf read FILE in
+ * a fresh process and expect a resumption, a full handshake, or a refusal naming the denied
+ * intermediate (depth 1) or leaf (depth 0).
+ * The one-process phases: cache keeps the bytes as they are and expects a resumption. Each of these
+ * expects a full handshake: strip (no field, as an openssl35 before 0008 writes); flip (a digest's
+ * byte changed); and, with the field's SHA-256 recomputed so that only its shape is wrong,
+ * truncate (a certificate one byte short), version (a format 0008 does not know) and empty (no
+ * certificate). cut (the bytes end inside the field) expects bytes that do not decode. A client
+ * decodes each into the session object it had, field and all (d2i's reuse of *a).
+ */
+static const char *serial_phase;
+static unsigned char *cache_der;
+static long cache_len;
+static int cache_undecodable;
+
+/* The DER element at p, n bytes left: the size of its tag and length (hdr) and its length (len). */
+static int der_header(const unsigned char *p, long n, long *hdr, long *len)
+{
+    long i = 1, l = 0;
+    int k;
+
+    if (n < 2)
+        return 0;
+    if ((p[0] & 0x1f) == 0x1f)
+        while (i < n && (p[i++] & 0x80) != 0)
+            continue;
+    if (i >= n)
+        return 0;
+    if (p[i] < 0x80) {
+        l = p[i++];
+    } else {
+        k = p[i++] & 0x7f;
+        if (k == 0 || k > 3 || i + k > n)
+            return 0;
+        for (; k > 0; k--)
+            l = (l << 8) | p[i++];
+    }
+    if (l > n - i)
+        return 0;
+    *hdr = i;
+    *len = l;
+    return 1;
+}
+
+static long der_put_len(unsigned char *out, long len)
+{
+    if (len < 0x80) {
+        out[0] = (unsigned char)len;
+        return 1;
+    }
+    if (len < 0x100) {
+        out[0] = 0x81;
+        out[1] = (unsigned char)len;
+        return 2;
+    }
+    out[0] = 0x82;
+    out[1] = (unsigned char)(len >> 8);
+    out[2] = (unsigned char)len;
+    return 3;
+}
+
+/*
+ * The session DER with 0008's field ([100], an OCTET STRING) edited as PHASE says, or NULL when it
+ * holds no such field. The field's contents are a format byte, 84 bytes per certificate (sha256,
+ * sha1, tbs-sha256) and a SHA-256 of what precedes it; flip changes the last certificate's last byte.
+ */
+static unsigned char *edit_session(const unsigned char *der, long n, long *outlen)
+{
+    long hdr, len, ohdr, olen, at, field = -1, fhdr = 0, flen = 0, ihdr, ilen, dlen, m = 0, flen2;
+    unsigned char *out, *data;
+    unsigned char lb[4];
+
+    if (n < 1 || der[0] != 0x30 || !der_header(der, n, &ohdr, &olen))
+        return NULL;
+    for (at = ohdr; at < ohdr + olen; at += hdr + len) {
+        if (!der_header(der + at, ohdr + olen - at, &hdr, &len))
+            return NULL;
+        if (hdr >= 3 && der[at] == 0xbf && der[at + 1] == 0x64) {
+            field = at;
+            fhdr = hdr;
+            flen = len;
+        }
+    }
+    if (field < 0 || der[field + fhdr] != 0x04
+        || !der_header(der + field + fhdr, flen, &ihdr, &ilen) || ilen < 34)
+        return NULL;
+    if ((out = OPENSSL_malloc((size_t)n + 16)) == NULL)
+        return NULL;
+    if (strcmp(serial_phase, "cut") == 0) {
+        memcpy(out, der, (size_t)field + 3);
+        *outlen = field + 3;
+        return out;
+    }
+    if ((data = OPENSSL_memdup(der + field + fhdr + ihdr, (size_t)ilen)) == NULL) {
+        OPENSSL_free(out);
+        return NULL;
+    }
+    dlen = ilen;
+    if (strcmp(serial_phase, "flip") == 0) {
+        data[dlen - 33] ^= 1;
+    } else if (strcmp(serial_phase, "strip") != 0) {
+        if (strcmp(serial_phase, "truncate") == 0)
+            memmove(data + dlen - 33, data + dlen - 32, 32);
+        dlen = strcmp(serial_phase, "truncate") == 0 ? dlen - 1
+            : strcmp(serial_phase, "empty") == 0 ? 33 : dlen;
+        if (strcmp(serial_phase, "version") == 0)
+            data[0] = 2;
+        if (!EVP_Digest(data, (size_t)dlen - 32, data + dlen - 32, NULL, EVP_sha256(), NULL)) {
+            OPENSSL_free(data);
+            OPENSSL_free(out);
+            return NULL;
+        }
+    }
+    /* The children before the field, the field rebuilt (none for strip), the children after it. */
+    m = 0;
+    memcpy(out + 8, der + ohdr, (size_t)(field - ohdr));
+    m = field - ohdr;
+    if (strcmp(serial_phase, "strip") != 0) {
+        flen2 = 1 + der_put_len(lb, dlen) + dlen;
+        out[8 + m++] = 0xbf;
+        out[8 + m++] = 0x64;
+        m += der_put_len(out + 8 + m, flen2);
+        out[8 + m++] = 0x04;
+        m += der_put_len(out + 8 + m, dlen);
+        memcpy(out + 8 + m, data, (size_t)dlen);
+        m += dlen;
+    }
+    memcpy(out + 8 + m, der + field + fhdr + flen, (size_t)(ohdr + olen - field - fhdr - flen));
+    m += ohdr + olen - field - fhdr - flen;
+    OPENSSL_free(data);
+    /* The outer SEQUENCE's header, moved up against its children. */
+    hdr = 1 + der_put_len(lb, m);
+    out[8 - hdr] = 0x30;
+    der_put_len(out + 9 - hdr, m);
+    memmove(out, out + 8 - hdr, (size_t)(hdr + m));
+    *outlen = hdr + m;
+    return out;
+}
+
+static int new_session(SSL *ssl, SSL_SESSION *session)
+{
+    unsigned char *der = NULL;
+    long len = i2d_SSL_SESSION(session, &der);
+
+    (void)ssl;
+    OPENSSL_free(cache_der);
+    cache_der = NULL;
+    if (len > 0 && strcmp(serial_phase, "cache") == 0) {
+        cache_der = der;
+        cache_len = len;
+        return 0;
+    }
+    if (len > 0)
+        cache_der = edit_session(der, len, &cache_len);
+    OPENSSL_free(der);
+    return 0;
+}
+
+static SSL_SESSION *get_session(SSL *ssl, const unsigned char *id, int idlen, int *copy)
+{
+    const unsigned char *in = cache_der;
+    SSL_SESSION *session;
+
+    (void)ssl;
+    (void)id;
+    (void)idlen;
+    *copy = 0;
+    if (cache_der == NULL)
+        return NULL;
+    session = d2i_SSL_SESSION(NULL, &in, cache_len);
+    if (session == NULL) {
+        cache_undecodable = 1;
+        ERR_clear_error();
+    }
+    return session;
+}
+
+/* One handshake: EXPECT 1 resumes, 0 is a full handshake, -1 is refused as denied (refuse's depth). */
+static int serial_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session, int expect)
+{
+    BIO *a = NULL, *b = NULL;
+    SSL *c = SSL_new(client), *s = SSL_new(server);
+    int i, ok = 0;
+    char byte;
+
+    if (c == NULL || s == NULL || !BIO_new_bio_pair(&a, 0, &b, 0))
+        goto end;
+    SSL_set_bio(c, a, a);
+    SSL_set_bio(s, b, b);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    if (*session != NULL && !SSL_set_session(c, *session))
+        goto end;
+    for (i = 0; i < 32 && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++) {
+        if (!step(c) || !step(s)) {
+            ok = expect < 0 && names_refusal(strcmp(serial_phase, "refuse-leaf") == 0
+                    ? "denied by ca-certs: certificate at depth 0, sha256 "
+                    : "denied by ca-certs: certificate at depth 1, sha256 ")
+                && !SSL_session_reused(c) && !SSL_session_reused(s);
+            goto end;
+        }
+    }
+    if (i == 32 || expect < 0 || SSL_session_reused(c) != expect || SSL_session_reused(s) != expect
+        || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
+        goto end;
+    SSL_SESSION_free(*session);
+    *session = SSL_get1_session(c);
+    if (*session == NULL || !SSL_SESSION_is_resumable(*session))
+        goto end;
+    SSL_shutdown(c);
+    SSL_shutdown(s);
+    ok = 1;
+ end:
+    if (!ok) {
+        fprintf(stderr, "%s %s: expected %d, client reused %d, server reused %d\n", mode, serial_phase,
+            expect, c ? SSL_session_reused(c) : -1, s ? SSL_session_reused(s) : -1);
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_free(c);
+    SSL_free(s);
+    return ok;
+}
+
+static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
+{
+    const char *chain = argv[3], *key = argv[4], *root = argv[5], *file = argv[6];
+    int verifier_is_server = strncmp(mode, "serial-server", 13) == 0;
+    int unverified = strstr(mode, "-unverified") != NULL;
+    int fresh = strcmp(serial_phase, "resume") == 0 || strcmp(serial_phase, "full") == 0
+        || strncmp(serial_phase, "refuse", 6) == 0;
+    int one = !fresh && strcmp(serial_phase, "save") != 0;
+    int ok = 0, expect;
+    unsigned char keys[80];
+    SSL_CTX *v = verifier_is_server ? server : client;
+    SSL_SESSION *session = NULL;
+    unsigned char *der = NULL, *edited = NULL;
+    const unsigned char *in;
+    long len = 0, i;
+    unsigned int x;
+    FILE *f = NULL;
+    char *hex = NULL;
+
+    for (i = 0; i < 80; i++)
+        keys[i] = (unsigned char)(i * 7 + 1);
+    SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    SSL_CTX_set_verify(v, SSL_VERIFY_PEER | (verifier_is_server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0),
+        unverified ? let_pass : NULL);
+    if (unverified)
+        SSL_CTX_set_cert_store(v, X509_STORE_new());
+    if ((!unverified && !SSL_CTX_load_verify_locations(v, root, NULL))
+        || !SSL_CTX_set_session_id_context(server, (const unsigned char *)"t", 1)
+        || !SSL_CTX_set_tlsext_ticket_keys(server, keys, sizeof(keys))
+        || !SSL_CTX_use_certificate_chain_file(server, chain)
+        || !SSL_CTX_use_PrivateKey_file(server, key, SSL_FILETYPE_PEM)
+        || (verifier_is_server && (!SSL_CTX_use_certificate_chain_file(client, chain)
+                || !SSL_CTX_use_PrivateKey_file(client, key, SSL_FILETYPE_PEM))))
+        return 0;
+    if (verifier_is_server && one) {
+        SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
+        SSL_CTX_set_session_cache_mode(server, SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_INTERNAL);
+        SSL_CTX_sess_set_new_cb(server, new_session);
+        SSL_CTX_sess_set_get_cb(server, get_session);
+    }
+    if (fresh) {
+        if ((f = fopen(file, "r")) == NULL || (hex = OPENSSL_zalloc(65536)) == NULL
+            || fgets(hex, 65536, f) == NULL || (der = OPENSSL_malloc(32768)) == NULL)
+            goto end;
+        for (len = 0; len < 32768 && sscanf(hex + 2 * len, "%2x", &x) == 1; len++)
+            der[len] = (unsigned char)x;
+        in = der;
+        if ((session = d2i_SSL_SESSION(NULL, &in, len)) == NULL)
+            goto end;
+        expect = strcmp(serial_phase, "resume") == 0 ? 1 : strcmp(serial_phase, "full") == 0 ? 0 : -1;
+        ok = serial_pair(client, server, &session, expect);
+        goto end;
+    }
+    if (!serial_pair(client, server, &session, 0))
+        goto end;
+    if (strcmp(serial_phase, "save") == 0) {
+        if ((len = i2d_SSL_SESSION(session, &der)) <= 0 || (f = fopen(file, "w")) == NULL)
+            goto end;
+        for (i = 0; i < len; i++)
+            fprintf(f, "%02x", der[i]);
+        ok = fprintf(f, "\n") > 0;
+        goto end;
+    }
+    if (!verifier_is_server) {
+        SSL_SESSION *got;
+
+        if ((len = i2d_SSL_SESSION(session, &der)) <= 0)
+            goto end;
+        if (strcmp(serial_phase, "cache") != 0) {
+            if ((edited = edit_session(der, len, &len)) == NULL) {
+                fprintf(stderr, "%s %s: the session holds no [100] field\n", mode, serial_phase);
+                goto end;
+            }
+            OPENSSL_free(der);
+            der = edited;
+        }
+        in = der;
+        got = d2i_SSL_SESSION(&session, &in, len);
+        if (strcmp(serial_phase, "cut") == 0) {
+            ok = got == NULL;
+            goto end;
+        }
+        if (got == NULL)
+            goto end;
+    } else if (cache_der == NULL) {
+        fprintf(stderr, "%s %s: no session, or no [100] field, reached the cache\n", mode, serial_phase);
+        goto end;
+    }
+    ok = serial_pair(client, server, &session, strcmp(serial_phase, "cache") == 0)
+        && (!verifier_is_server || cache_undecodable == (strcmp(serial_phase, "cut") == 0));
+ end:
+    if (f != NULL)
+        fclose(f);
+    OPENSSL_free(hex);
+    OPENSSL_free(der);
+    OPENSSL_free(cache_der);
+    SSL_SESSION_free(session);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     SSL_CTX *client = SSL_CTX_new(TLS_client_method());
     SSL_CTX *server = SSL_CTX_new(TLS_server_method());
     SSL_SESSION *session = NULL;
-    int version, control, ok, ordinary, full, unverified, app;
+    int version, control, ok, ordinary, imported, unverified, app, roundtrip;
 
-    if ((argc < 5 || argc > 7) || client == NULL || server == NULL)
+    if (argc < 5 || client == NULL || server == NULL)
         return 2;
     version = strcmp(argv[1], "1.2") == 0 ? TLS1_2_VERSION : TLS1_3_VERSION;
     mode = argv[2];
     self = argv[0];
     version_arg = argv[1];
     signal(SIGPIPE, SIG_IGN);
+    if (strncmp(mode, "serial-", 7) == 0) {
+        if (argc != 8)
+            return 2;
+        serial_phase = argv[7];
+        ok = SSL_CTX_set_max_proto_version(client, version)
+            && SSL_CTX_set_min_proto_version(client, version)
+            && serial(client, server, argv);
+        SSL_CTX_free(client);
+        SSL_CTX_free(server);
+        return !ok;
+    }
+    if (argc > 7)
+        return 2;
     ordinary = strcmp(mode, "clean-import") == 0 || strcmp(mode, "denied-import") == 0;
-    full = strcmp(mode, "import") == 0 || strcmp(mode, "pin-import") == 0;
+    /* import and pin-import: a session ca-certs checked, as bytes and back, resumes (0008) */
+    imported = strcmp(mode, "import") == 0 || strcmp(mode, "pin-import") == 0;
     control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0
         || strcmp(mode, "clean-import") == 0;
     /*
@@ -525,8 +876,13 @@ int main(int argc, char **argv)
      * check is no evidence (unverified-app-internal).
      */
     unverified = strcmp(mode, "unverified") == 0 || strcmp(mode, "unverified-changed") == 0;
-    app = strcmp(mode, "unverified-app") == 0 ? 1 : strcmp(mode, "unverified-app-error") == 0 ? 2
-        : strcmp(mode, "unverified-app-internal") == 0 ? 3 : 0;
+    app = strcmp(mode, "unverified-app") == 0 ? 1 : strncmp(mode, "unverified-app-error", 20) == 0 ? 2
+        : strncmp(mode, "unverified-app-internal", 23) == 0 ? 3 : 0;
+    /*
+     * 0008: a session that does not count as checked carries no identities, so as bytes and back
+     * (-import) it takes a full handshake, as it does in this process.
+     */
+    roundtrip = ordinary || imported || (app > 1 && strstr(mode, "-import") != NULL);
     SSL_CTX_set_verify(client, SSL_VERIFY_PEER, NULL);
     if (strcmp(mode, "rewrite") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
@@ -566,11 +922,12 @@ int main(int argc, char **argv)
         if (app != 1)
             expect_verify = X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
     }
-    if (strcmp(mode, "server-unverified") == 0 || strcmp(mode, "server-unverified-app") == 0
-        || strcmp(mode, "server-unverified-app-error") == 0) {
+    if (strncmp(mode, "server-unverified", 17) == 0 && strstr(mode, "-changed") == NULL) {
+        int tickets = strstr(mode, "-ticket") != NULL;
+
         ok = server_resume(client, server, argv[3], argv[4],
-            strcmp(mode, "server-unverified-app") == 0 ? 1
-                : strcmp(mode, "server-unverified-app-error") == 0 ? 2 : 0);
+            strncmp(mode, "server-unverified-app-error", 27) == 0 ? 2
+                : strncmp(mode, "server-unverified-app", 21) == 0 ? 1 : 0, tickets);
         SSL_CTX_free(client);
         SSL_CTX_free(server);
         return !ok;
@@ -622,7 +979,7 @@ int main(int argc, char **argv)
     ok = connect_pair(client, server, &session, "allowed.test", 0, 0);
     if (ordinary)
         SSL_CTX_set_verify(client, SSL_VERIFY_NONE, let_pass);
-    if (ok && (ordinary || full)) {
+    if (ok && roundtrip) {
         unsigned char *data = NULL;
         const unsigned char *in;
         int len = i2d_SSL_SESSION(session, &data);
@@ -642,8 +999,8 @@ int main(int argc, char **argv)
     ok = ok && connect_pair(client, server, &session,
             control || unverified || app ? "allowed.test"
                 : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
-            strcmp(mode, "unverified-changed") == 0 || (!control && !full && !unverified && !app),
-            control || strcmp(mode, "unverified") == 0 || app == 1);
+            strcmp(mode, "unverified-changed") == 0 || (!control && !imported && !unverified && !app),
+            control || imported || strcmp(mode, "unverified") == 0 || app == 1);
     SSL_SESSION_free(session);
     SSL_CTX_free(client);
     SSL_CTX_free(server);
