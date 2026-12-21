@@ -37,10 +37,10 @@
          i = 0;
      s->verify_result = X509_STORE_CTX_get_error(ctx);
 +    /*
-+     * openssl-35: the session may resume only when ca-certs' deny check ran over the chain
-+     * X509_verify_cert built, on this store context, and denied nothing (mgt_clean): never for a
-+     * raw public key, an application verifier that ran no X509_verify_cert here, or a verification
-+     * that failed or stopped before the check finished.
++     * openssl-35: ca-certs' deny check ran over the chain X509_verify_cert built, on this store
++     * context, and denied nothing (mgt_clean). It lets a session resume beside a clean verify
++     * result: never set for a raw public key, an application verifier that ran no X509_verify_cert
++     * here, or a verification that failed or stopped before the check finished.
 +     */
 +    s->mgt_chain_checked = sk != NULL && i > 0 && ctx->mgt_clean && !ctx->mgt_denied;
      if (!ossl_x509_mavergreen_refusal_text(ctx, s->mgt_refusal, sizeof(s->mgt_refusal)))
@@ -78,23 +78,26 @@
       * earlier versions. If client_ca_names is populated then it is only used
 --- a/ssl/statem/statem_clnt.c
 +++ b/ssl/statem/statem_clnt.c
-@@ -2199,7 +2199,7 @@
+@@ -2199,7 +2199,8 @@
  
      X509_free(s->session->peer);
      s->session->peer = x;
 -    s->session->mgt_checked = i > 0 && s->verify_result == X509_V_OK;
-+    s->session->mgt_checked = i > 0 && s->mgt_chain_checked;
++    /* openssl-35: a clean verification, or ca-certs' own check of the chain (0007) */
++    s->session->mgt_checked = i > 0 && (s->verify_result == X509_V_OK || s->mgt_chain_checked);
      s->session->verify_result = s->verify_result;
      /* Ensure there is no RPK */
      EVP_PKEY_free(s->session->peer_rpk);
 --- a/ssl/statem/statem_srvr.c
 +++ b/ssl/statem/statem_srvr.c
-@@ -3852,7 +3852,7 @@
+@@ -3852,7 +3852,9 @@
  
      X509_free(s->session->peer);
      s->session->peer = sk_X509_shift(sk);
 -    s->session->mgt_checked = s->verify_result == X509_V_OK;
-+    s->session->mgt_checked = s->session->peer != NULL && s->mgt_chain_checked;
++    /* openssl-35: a clean verification, or ca-certs' own check of the chain (0007) */
++    s->session->mgt_checked = s->verify_result == X509_V_OK
++        || (s->session->peer != NULL && s->mgt_chain_checked);
      s->session->verify_result = s->verify_result;
  
      OSSL_STACK_OF_X509_free(s->session->peer_chain);

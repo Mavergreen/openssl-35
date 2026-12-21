@@ -219,25 +219,26 @@ This reader also supports format 3 for hostname-specific denials.
   signature is not checked here, being a trust anchor), client and server, is refused as denied
   with nothing queued ahead of it, once a direct verification shows upstream queues its error first.
   **Upward:** none; the trust is ours.
-- **`0007-mavergreen-trust-resume-checked.patch`** (`ssl/`, `crypto/x509/`, every platform) says what
-  "checked" means for 0002's resumption rule. It meant `X509_V_OK`, so a session an application
-  accepted unverified (node's `rejectUnauthorized: false`: a self-signed or untrusted peer under a
-  callback that lets every error pass) never resumed under ca-certs' global deny list, unlike
-  upstream, and node's own resumption tests failed (nodejs-24#38). Since 0006 a deny aborts the
-  handshake under any callback, so what resumption needs is that ca-certs' check ran over this
-  session's chain and denied nothing. `check_mavergreen_deny` records that on the store context
+- **`0007-mavergreen-trust-resume-checked.patch`** (`ssl/`, `crypto/x509/`, every platform) widens what
+  counts as "checked" for 0002's resumption rule. 0002 counted only a verify result of `X509_V_OK`,
+  so a session an application accepted unverified (node's `rejectUnauthorized: false`: a self-signed
+  or untrusted peer under a callback that lets every error pass) never resumed under ca-certs'
+  global deny list, unlike upstream, and node's own resumption tests failed (nodejs-24#38). Since
+  0006 a deny aborts the handshake under any callback, so a session whose chain ca-certs checked,
+  denying nothing, is as safe to resume. `check_mavergreen_deny` records that on the store context
   (`mgt_clean`) when it finishes; `ssl_cert.c` copies it to the connection (`mgt_chain_checked`)
   only for a certificate chain whose `X509_verify_cert` on that context returned success; the
-  client and the server set the session's `mgt_checked` from it. Nothing else counts: a raw public
-  key, an application verifier (`SSL_CTX_set_cert_verify_callback`) that runs no `X509_verify_cert`
-  on the handshake's context, a verification that failed or stopped before the check finished, a
-  broken store, and a serialized session (a ticket included) all keep `mgt_checked` 0 and take a
-  full handshake. Before 0007 an application verifier that left the verify result `X509_V_OK`
-  counted as checked; now it does not. A new generation still refuses resumption until restart,
-  and scoped rules still require a full handshake. CONSUMER.md: "Resuming a TLS session is a
-  verification". `tests/trust-consumer-test.sh` resumes an unverified session under a global deny
-  that does not match it, client and server (`unverified`, `server-unverified`); refuses it after
-  the deny list changed (`unverified-changed`, `server-unverified-changed`); and takes a full
-  handshake behind an application verifier (`unverified-app`, `server-unverified-app`), at TLS 1.2
-  and 1.3.
+  client and the server set the session's `mgt_checked` to 0002's condition (`X509_V_OK`) or that.
+  The widening adds nothing for a raw public key, an application verifier
+  (`SSL_CTX_set_cert_verify_callback`) that runs no `X509_verify_cert` on the handshake's context
+  (it still counts, as before, when it leaves `X509_V_OK`), a verification that failed or stopped
+  before the check finished, or a broken store; a serialized session (a ticket included) still
+  needs a full handshake, a new generation still refuses resumption until restart, and scoped rules
+  still require a full handshake. CONSUMER.md: "Resuming a TLS session is a verification".
+  `tests/trust-consumer-test.sh` resumes an unverified session under a global deny that does not
+  match it, client and server (`unverified`, `server-unverified`); refuses it after the deny list
+  changed (`unverified-changed`, `server-unverified-changed`); resumes behind an application
+  verifier that leaves `X509_V_OK` (`unverified-app`, `server-unverified-app`), and takes a full
+  handshake behind one that leaves an error and runs no check (`unverified-app-error`,
+  `server-unverified-app-error`), at TLS 1.2 and 1.3.
   **Upward:** none; the trust is ours.

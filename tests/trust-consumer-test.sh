@@ -233,9 +233,11 @@ for version in 1.2 1.3; do
   "$W/tls" "$version" clean-import "$W/cert" "$W/key" || fail "TLS $version callback could not resume clean leaf"
   # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- under global rules that
   #       deny nothing here, a session accepted unverified (self-signed, a callback that lets every
-  #       error pass, as node's) resumes, client and server; behind an application certificate
-  #       verifier, which runs no ca-certs check, it takes a full handshake.
-  for mode in unverified unverified-app server-unverified server-unverified-app; do
+  #       error pass, as node's) resumes, client and server, as does one an application verifier
+  #       passed clean; one an application verifier passed with an error, and no ca-certs check,
+  #       takes a full handshake.
+  for mode in unverified unverified-app unverified-app-error server-unverified server-unverified-app \
+    server-unverified-app-error; do
     "$W/tls" "$version" "$mode" "$W/cert" "$W/key" || fail "TLS $version $mode: wrong resumption"
     echo "ok: TLS $version $mode: resumption as upstream's unless ca-certs could not check"
   done
