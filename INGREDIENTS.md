@@ -203,7 +203,10 @@ This reader also supports format 3 for hostname-specific denials.
   `X509_V_ERR_CERT_REJECTED` or `X509_V_ERR_UNSPECIFIED`, and the alerts are unchanged. A rejection
   ca-certs did not make is unchanged. The broken store's own X509 error, queued ahead of the TLS
   refusal, carries the same words: a program may report only the first queued error, and node does
-  (nodejs-24#38). These are all the aborts 0001-0005 add (`statem_clnt.c` twice,
+  (nodejs-24#38). And where ca-certs refuses a peer's chain, the errors the verification queued
+  before it (upstream's own, such as `ASN1_item_verify_ctx`'s on a signature that does not verify,
+  which the callback let pass) are dropped, so the refusal is the only error queued; a refusal
+  ca-certs did not make keeps them, as upstream. These are all the aborts 0001-0005 add (`statem_clnt.c` twice,
   `statem_srvr.c` through `ssl_cert.c`, `ssl_sess.c`). CONSUMER.md 3 and 5: "the refusal reads
   'denied'", "Denied is the last word". `tests/trust-consumer-test.sh` holds every refusing TLS mode to
   its words and verify result, and runs 041's and 050's rules under node's callback, client and
@@ -211,5 +214,7 @@ This reader also supports format 3 for hostname-specific denials.
   host-scoped deny; an untrusted leaf, and an application's own `X509_V_ERR_UNSPECIFIED` on a sound
   store, carry none of these words. Every refusal's first queued error must carry its words too,
   at TLS 1.2 and 1.3, the server's refused resumption included (its client a fresh process, which
-  reads the new generation as its first, so only the server can refuse).
+  reads the new generation as its first, so only the server can refuse), and a deny behind a
+  signature that does not verify (CONSUMER.md row 066's shape), client and server, is refused as
+  denied with nothing queued ahead of it.
   **Upward:** none; the trust is ours.

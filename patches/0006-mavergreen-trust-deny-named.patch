@@ -210,31 +210,50 @@
              return CON_FUNC_ERROR;
          }
      }
-@@ -2140,8 +2141,13 @@
+@@ -2139,9 +2140,20 @@
+             || ((s->verify_callback != NULL || SSL_CONNECTION_GET_CTX(s)->app_verify_callback != NULL)
                  && (s->verify_result == X509_V_ERR_CERT_REJECTED
                      || s->verify_result == X509_V_ERR_UNSPECIFIED)))) {
-         ERR_clear_last_mark();
+-        ERR_clear_last_mark();
 -        SSLfatal(s, ssl_x509err2alert(s->verify_result),
 -            SSL_R_CERTIFICATE_VERIFY_FAILED);
-+        /* openssl-35: ca-certs' refusal says why (CONSUMER.md 3 and 5). */
-+        if (s->mgt_refusal[0] != '\0')
++        /*
++         * openssl-35: ca-certs' refusal says why (CONSUMER.md 3 and 5), and is the only error queued:
++         * the errors this verification queued are the ones the callback let pass, and a program may
++         * report only the first queued error (node does).
++         */
++        if (s->mgt_refusal[0] != '\0') {
++            ERR_pop_to_mark();
 +            SSLfatal_data(s, ssl_x509err2alert(s->verify_result),
 +                SSL_R_CERTIFICATE_VERIFY_FAILED, "%s", s->mgt_refusal);
-+        else
++        } else {
++            ERR_clear_last_mark();
 +            SSLfatal(s, ssl_x509err2alert(s->verify_result),
 +                SSL_R_CERTIFICATE_VERIFY_FAILED);
++        }
          return WORK_ERROR;
      }
      ERR_pop_to_mark(); /* but we keep s->verify_result */
 --- a/ssl/statem/statem_srvr.c
 +++ b/ssl/statem/statem_srvr.c
-@@ -3806,8 +3806,13 @@
+@@ -3804,10 +3804,24 @@
+         }
+     } else {
          EVP_PKEY *pkey;
++        ERR_set_mark();
          i = ssl_verify_cert_chain(s, sk);
++        /*
++         * openssl-35: ca-certs' refusal says why (CONSUMER.md 3 and 5), and is the only error queued:
++         * the errors this verification queued are the ones the callback let pass, and a program may
++         * report only the first queued error (node does). Any other outcome keeps them, as upstream.
++         */
++        if (i <= 0 && s->mgt_refusal[0] != '\0')
++            ERR_pop_to_mark();
++        else
++            ERR_clear_last_mark();
          if (i <= 0) {
 -            SSLfatal(s, ssl_x509err2alert(s->verify_result),
 -                SSL_R_CERTIFICATE_VERIFY_FAILED);
-+            /* openssl-35: ca-certs' refusal says why (CONSUMER.md 3 and 5). */
 +            if (s->mgt_refusal[0] != '\0')
 +                SSLfatal_data(s, ssl_x509err2alert(s->verify_result),
 +                    SSL_R_CERTIFICATE_VERIFY_FAILED, "%s", s->mgt_refusal);

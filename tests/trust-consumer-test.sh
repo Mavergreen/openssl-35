@@ -40,7 +40,9 @@
 #              way, and an untrusted leaf, or an application's own X509_V_ERR_UNSPECIFIED on a
 #              sound store, carries none of ca-certs' words. Each refusal's first queued error
 #              carries its words too (node reports only that one), and a server refuses a client's
-#              resumption after the policy changed with "ca-certs trust changed".
+#              resumption after the policy changed with "ca-certs trust changed". A deny behind a
+#              signature that does not verify, whose upstream error is queued first, is still
+#              refused with only "denied by ca-certs" queued, client and server.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 fail() { echo "FAIL: $1"; exit 1; }
@@ -263,6 +265,12 @@ for version in 1.2 1.3; do
   "$W/tls" "$version" permissive-depth "$W/chain" "$W/lkey" "$ihash" \
     || fail "TLS $version permissive callback: a denied intermediate is not refused as denied at depth 1"
   echo "ok: TLS $version a denied intermediate is refused as denied, naming depth 1 and its sha256"
+  # spec: ca-certs CONSUMER.md, row 066 -- upstream's own error, queued first, does not hide the deny.
+  for mode in badsig badsig-client-cert; do
+    "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$ihash" \
+      || fail "TLS $version $mode: a deny behind a signature that does not verify is not refused as denied"
+    echo "ok: TLS $version $mode: a deny behind a signature that does not verify is refused as denied"
+  done
   echo 'mavergreen-trust 3' > "$STORE/format"
   echo "host allowed.test sha256 $hash" > "$STORE/deny"
   "$W/tls" "$version" permissive "$W/cert" "$W/key" || fail "TLS $version permissive callback: a host-scoped deny is not refused as denied"

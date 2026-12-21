@@ -118,6 +118,25 @@ static int refused_as_expected(SSL *ssl)
     return SSL_get_verify_result(ssl) == X509_V_ERR_CERT_REJECTED && names_refusal(DENIED);
 }
 
+/*
+ * badsig modes: flip the last byte of a certificate's signature, so that upstream's own check of it
+ * fails and queues an error (ASN1_item_verify_ctx's EVP lib) ahead of ca-certs' refusal.
+ * spec: ca-certs CONSUMER.md, row 066 -- an intermediate whose signature does not verify, and that
+ *       is denied, is refused as denied under node's callback.
+ */
+static int corrupt_signature(X509 *x)
+{
+    const ASN1_BIT_STRING *sig = NULL;
+
+    if (x == NULL)
+        return 0;
+    X509_get0_signature(&sig, NULL, x);
+    if (sig == NULL || sig->length < 1)
+        return 0;
+    ((ASN1_BIT_STRING *)sig)->data[sig->length - 1] ^= 1;
+    return 1;
+}
+
 static int step(SSL *ssl)
 {
     int rc = SSL_do_handshake(ssl);
@@ -197,7 +216,8 @@ static int client_cert(SSL_CTX *client, SSL_CTX *server, const char *cert, const
         || (c = SSL_new(client)) == NULL || (s = SSL_new(server)) == NULL
         || !BIO_new_bio_pair(&a, 0, &b, 0)
         || !SSL_use_certificate_file(c, cert, SSL_FILETYPE_PEM)
-        || !SSL_use_PrivateKey_file(c, key, SSL_FILETYPE_PEM))
+        || !SSL_use_PrivateKey_file(c, key, SSL_FILETYPE_PEM)
+        || (strcmp(mode, "badsig-client-cert") == 0 && !corrupt_signature(SSL_get_certificate(c))))
         goto end;
     SSL_set_bio(c, a, a);
     SSL_set_bio(s, b, b);
@@ -357,7 +377,8 @@ int main(int argc, char **argv)
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, rewrite_name);
     if (ordinary || strcmp(mode, "pin") == 0 || strcmp(mode, "pin-import") == 0)
         SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
-    if (strcmp(mode, "permissive-depth") == 0) {
+    if (strcmp(mode, "permissive-depth") == 0 || strcmp(mode, "badsig") == 0
+        || strcmp(mode, "badsig-client-cert") == 0) {
         if (argc != 6)
             return 2;
         BIO_snprintf(expect_text, sizeof(expect_text),
@@ -401,14 +422,18 @@ int main(int argc, char **argv)
     if (strcmp(mode, "permissive") == 0 || strcmp(mode, "client-cert") == 0
         || strcmp(mode, "broken") == 0 || strcmp(mode, "broken-client-cert") == 0
         || strcmp(mode, "permissive-depth") == 0 || strcmp(mode, "untrusted") == 0
-        || strcmp(mode, "app-unspecified") == 0) {
+        || strcmp(mode, "app-unspecified") == 0 || strcmp(mode, "badsig") == 0
+        || strcmp(mode, "badsig-client-cert") == 0) {
         /* untrusted: the default callback and no anchors; app-unspecified: the application's verifier */
         SSL_CTX_set_verify(client, SSL_VERIFY_PEER, strcmp(mode, "untrusted") == 0 ? NULL : let_pass);
         if (strcmp(mode, "untrusted") == 0)
             SSL_CTX_set_cert_store(client, X509_STORE_new());
         if (strcmp(mode, "app-unspecified") == 0)
             SSL_CTX_set_cert_verify_callback(client, fail_unspecified, NULL);
+        if (strcmp(mode, "badsig") == 0 && !corrupt_signature(SSL_CTX_get0_certificate(server)))
+            return 2;
         ok = strcmp(mode, "client-cert") != 0 && strcmp(mode, "broken-client-cert") != 0
+            && strcmp(mode, "badsig-client-cert") != 0
             ? connect_pair(client, server, &session, "allowed.test", 1, 0)
             : client_cert(client, server, argv[3], argv[4]);
         SSL_SESSION_free(session);

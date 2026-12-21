@@ -1,0 +1,1 @@
+When ca-certs refuses a connection, its reason is now the only error a program sees, even when the certificate also failed another check.
