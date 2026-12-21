@@ -38,7 +38,9 @@
 #              a resumption after the policy changed with "ca-certs trust changed". A denied
 #              intermediate names depth 1 and its sha256, a host-scoped deny is refused the same
 #              way, and an untrusted leaf, or an application's own X509_V_ERR_UNSPECIFIED on a
-#              sound store, carries none of ca-certs' words.
+#              sound store, carries none of ca-certs' words. Each refusal's first queued error
+#              carries its words too (node reports only that one), and a server refuses a client's
+#              resumption after the policy changed with "ca-certs trust changed".
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 fail() { echo "FAIL: $1"; exit 1; }
@@ -236,6 +238,16 @@ for version in 1.2 1.3; do
     STORE="$next"
     echo "ok: TLS $version after $policy publication"
   done
+  # spec: ca-certs CONSUMER.md rule 5 -- the server's side of a resumption after the policy changed:
+  #       the server checked the client's certificate, so it refuses the resumption with the restart.
+  prev="$W/stores/$version-server-before"; next="$W/stores/$version-server-changed"
+  cp -R "$STORE" "$prev"; cp -R "$STORE" "$next"
+  echo "sha1 0123456789abcdef0123456789abcdef01234567" > "$prev/deny"
+  ln -sfn "$prev" "$W/ca-certs/var/trust/system/current"
+  "$W/tls" "$version" server-changed "$W/cert" "$W/key" "$W/ca-certs/var/trust/system/current" "$next" \
+    || fail "TLS $version server resumed a client session after the policy changed"
+  STORE="$next"
+  echo "ok: TLS $version server after changed publication"
   "$W/tls" "$version" denied-import "$W/cert" "$W/key" || fail "TLS $version callback resumed denied leaf"
   echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback

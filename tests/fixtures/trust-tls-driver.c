@@ -1,11 +1,17 @@
 /* Two in-memory TLS clients share a session, with explicit trust. */
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
 static const char *mode;
+/* server-changed: this program and its TLS version, to run resume-client */
+static const char *self, *version_arg;
 static X509 *substitute;
 /* permissive-depth: the exact words its refusal must carry */
 static char expect_text[256];
@@ -67,13 +73,19 @@ static int accept_all(X509_STORE_CTX *ctx, void *arg)
 #define BROKEN "ca-certs store is broken: "
 #define CHANGED "ca-certs trust changed since this process read it: restart the program to use it"
 
+/*
+ * The refusal's words, on the last queued error (the SSL one) and on the first: node's TLS error
+ * carries only the first queued error (nodejs-24's tests/fixtures/trust-case-verdict.js).
+ */
 static int names_refusal(const char *why)
 {
-    const char *data = NULL;
-    int flags = 0;
+    const char *data = NULL, *first = NULL;
+    int flags = 0, first_flags = 0;
 
+    ERR_peek_error_data(&first, &first_flags);
     return ERR_GET_REASON(ERR_peek_last_error_data(&data, &flags)) == SSL_R_CERTIFICATE_VERIFY_FAILED
-        && (flags & ERR_TXT_STRING) != 0 && data != NULL && strstr(data, why) != NULL;
+        && (flags & ERR_TXT_STRING) != 0 && data != NULL && strstr(data, why) != NULL
+        && (first_flags & ERR_TXT_STRING) != 0 && first != NULL && strstr(first, why) != NULL;
 }
 
 /* Whether the last error carries any of ca-certs' words. */
@@ -99,7 +111,7 @@ static int refused_as_expected(SSL *ssl)
         return v == X509_V_ERR_UNSPECIFIED && !mentions_ca_certs();
     if (expect_text[0] != '\0')
         return v == X509_V_ERR_CERT_REJECTED && names_refusal(expect_text);
-    if (strcmp(mode, "changed") == 0)
+    if (strcmp(mode, "changed") == 0 || strcmp(mode, "server-changed") == 0)
         return names_refusal(CHANGED);
     if (strncmp(mode, "broken", 6) == 0)
         return SSL_get_verify_result(ssl) == X509_V_ERR_UNSPECIFIED && names_refusal(BROKEN);
@@ -209,6 +221,119 @@ static int client_cert(SSL_CTX *client, SSL_CTX *server, const char *cert, const
     return ok;
 }
 
+/*
+ * The server's side of a resumption after the policy changed (server-changed): the server checks
+ * the client's certificate, a new generation is published (PUBLISHED is relinked to NEXT), and a
+ * client offers the session again. That client is a fresh process (resume-client), which reads the
+ * new generation as its first: in this process the client's own check would refuse first. Only the
+ * server, still holding the old generation, can refuse, and it refuses with the restart.
+ */
+static int server_changed(SSL_CTX *client, SSL_CTX *server, const char *cert, const char *key,
+    const char *published, const char *next)
+{
+    SSL_SESSION *session = NULL;
+    SSL *c = NULL, *s = NULL;
+    BIO *a = NULL, *b = NULL;
+    unsigned char *der = NULL;
+    char *hex = NULL, fd[16], byte;
+    int sv[2] = { -1, -1 }, i, len = 0, ok = 0, status;
+    pid_t pid = -1;
+
+    SSL_CTX_set_verify(server, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    if (!SSL_CTX_load_verify_locations(server, cert, NULL)
+        || !SSL_CTX_set_session_id_context(server, (const unsigned char *)"t", 1)
+        || !SSL_CTX_use_certificate_file(client, cert, SSL_FILETYPE_PEM)
+        || !SSL_CTX_use_PrivateKey_file(client, key, SSL_FILETYPE_PEM)
+        || (c = SSL_new(client)) == NULL || (s = SSL_new(server)) == NULL
+        || !BIO_new_bio_pair(&a, 0, &b, 0))
+        goto end;
+    SSL_set_bio(c, a, a);
+    SSL_set_bio(s, b, b);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    for (i = 0; i < 32 && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++)
+        if (!step(c) || !step(s))
+            goto end;
+    /* The first handshake finishes with the client's certificate verified, its session kept. */
+    if (i == 32 || SSL_get_verify_result(s) != X509_V_OK
+        || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1
+        || (session = SSL_get1_session(c)) == NULL || !SSL_SESSION_is_resumable(session))
+        goto end;
+    SSL_shutdown(c);
+    SSL_shutdown(s);
+    SSL_free(c);
+    SSL_free(s);
+    c = s = NULL;
+    if ((len = i2d_SSL_SESSION(session, &der)) <= 0
+        || (hex = OPENSSL_malloc(2 * (size_t)len + 1)) == NULL)
+        goto end;
+    for (i = 0; i < len; i++)
+        BIO_snprintf(hex + 2 * i, 3, "%02x", der[i]);
+    if (unlink(published) != 0 || symlink(next, published) != 0
+        || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || (pid = fork()) < 0)
+        goto end;
+    if (pid == 0) {
+        close(sv[0]);
+        BIO_snprintf(fd, sizeof(fd), "%d", sv[1]);
+        execl(self, self, version_arg, "resume-client", cert, key, fd, hex, (char *)NULL);
+        _exit(127);
+    }
+    close(sv[1]);
+    sv[1] = -1;
+    if ((s = SSL_new(server)) == NULL || !SSL_set_fd(s, sv[0]))
+        goto end;
+    ok = SSL_accept(s) != 1 && refused_as_expected(s) && !SSL_session_reused(s);
+ end:
+    if (!ok) {
+        fprintf(stderr, "server-changed: server verify %ld, reused %d\n",
+            s ? SSL_get_verify_result(s) : -1L, s ? SSL_session_reused(s) : -1);
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_free(c);
+    SSL_free(s);
+    if (sv[0] >= 0)
+        close(sv[0]);
+    if (sv[1] >= 0)
+        close(sv[1]);
+    if (pid > 0)
+        waitpid(pid, &status, 0);
+    OPENSSL_free(der);
+    OPENSSL_free(hex);
+    SSL_SESSION_free(session);
+    return ok;
+}
+
+/* resume-client: offer the session HEX (DER) over the socket FD, checking no certificate. */
+static int resume_client(SSL_CTX *client, const char *fd, const char *hex)
+{
+    size_t n = strlen(hex) / 2, i;
+    unsigned char *der = OPENSSL_malloc(n + 1);
+    const unsigned char *in = der;
+    SSL_SESSION *session = NULL;
+    SSL *c = NULL;
+    unsigned int x;
+
+    if (der == NULL)
+        return 0;
+    for (i = 0; i < n; i++) {
+        if (sscanf(hex + 2 * i, "%2x", &x) != 1) {
+            OPENSSL_free(der);
+            return 0;
+        }
+        der[i] = (unsigned char)x;
+    }
+    session = d2i_SSL_SESSION(NULL, &in, (long)n);
+    OPENSSL_free(der);
+    SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    if (session != NULL && (c = SSL_new(client)) != NULL && SSL_set_fd(c, atoi(fd))
+        && SSL_set_session(c, session))
+        SSL_connect(c);
+    SSL_free(c);
+    SSL_SESSION_free(session);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     SSL_CTX *client = SSL_CTX_new(TLS_client_method());
@@ -220,6 +345,9 @@ int main(int argc, char **argv)
         return 2;
     version = strcmp(argv[1], "1.2") == 0 ? TLS1_2_VERSION : TLS1_3_VERSION;
     mode = argv[2];
+    self = argv[0];
+    version_arg = argv[1];
+    signal(SIGPIPE, SIG_IGN);
     ordinary = strcmp(mode, "clean-import") == 0 || strcmp(mode, "denied-import") == 0;
     full = strcmp(mode, "import") == 0 || strcmp(mode, "pin-import") == 0;
     control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0
@@ -251,6 +379,20 @@ int main(int argc, char **argv)
         || !SSL_CTX_use_certificate_chain_file(server, argv[3])
         || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
         return 2;
+    if (strcmp(mode, "resume-client") == 0) {
+        ok = argc == 7 && resume_client(client, argv[5], argv[6]);
+        SSL_CTX_free(client);
+        SSL_CTX_free(server);
+        return !ok;
+    }
+    if (strcmp(mode, "server-changed") == 0) {
+        if (argc != 7)
+            return 2;
+        ok = server_changed(client, server, argv[3], argv[4], argv[5], argv[6]);
+        SSL_CTX_free(client);
+        SSL_CTX_free(server);
+        return !ok;
+    }
     /*
      * spec: ca-certs trust-cases/consumer/041-denied-leaf and 050-unknown-format, under node's TLS
      * client: SSL_VERIFY_PEER with a callback that lets every error pass. The first handshake is

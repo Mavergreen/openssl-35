@@ -1,0 +1,1 @@
+A program that reports only the first error of a failed connection, as node does, now also learns that the ca-certs trust store is broken.
