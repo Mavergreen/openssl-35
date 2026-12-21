@@ -219,8 +219,9 @@ for version in 1.2 1.3; do
   done
   "$W/tls" "$version" denied-import "$W/cert" "$W/key" || fail "TLS $version callback resumed denied leaf"
   echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
-  # spec: 041-denied-leaf under a callback that lets every error pass (node's TLS client): refused at
-  #       once, SSL_get_verify_result is X509_V_ERR_CERT_REJECTED, and the error reads denied.
+  # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback
+  #       that lets every error pass (node's TLS client): refused at once, SSL_get_verify_result is
+  #       X509_V_ERR_CERT_REJECTED, and the error reads denied.
   "$W/tls" "$version" permissive "$W/cert" "$W/key" || fail "TLS $version permissive callback: a denied leaf is not refused as denied"
   echo "ok: TLS $version a denied leaf under a callback that lets every error pass is refused as denied"
   "$W/tls" "$version" client-cert "$W/cert" "$W/key" || fail "TLS $version permissive server: a denied client leaf is not refused as denied"

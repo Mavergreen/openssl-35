@@ -205,7 +205,7 @@ int main(int argc, char **argv)
         || !SSL_CTX_use_PrivateKey_file(server, argv[4], SSL_FILETYPE_PEM))
         return 2;
     /*
-     * spec: ca-certs trust-cases 041-denied-leaf, under node's TLS client: SSL_VERIFY_PEER with a
+     * spec: ca-certs trust-cases/consumer/041-denied-leaf, under node's TLS client: SSL_VERIFY_PEER with a
      * callback that lets every error pass. The first handshake is refused, at once, as denied.
      */
     if (strcmp(mode, "permissive") == 0 || strcmp(mode, "client-cert") == 0) {
