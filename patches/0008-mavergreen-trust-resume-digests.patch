@@ -65,7 +65,7 @@
          return -1;
      /* Only caller-supplied identities count. A SAN shared by two hosts is not a request for both. */
      if (mgt_deny.hosts != NULL && param != NULL) {
-@@ -410,11 +429,93 @@
+@@ -410,11 +429,102 @@
  }
  
  /*
@@ -136,15 +136,24 @@
 +        && CRYPTO_memcmp(md, p + len, OSSL_MGT_SHA256_LEN) == 0;
 +}
 +
-+/* 1 if a global rule denies any of the identities ids holds (session_ids_ok's), else 0. */
++/*
++ * 1 if a global rule denies any of the identities ids holds (session_ids_ok's), else 0; 1 also for
++ * identities too short to hold one, which session_ids_ok never passes.
++ */
 +static int mgt_ids_denied(const unsigned char *ids, size_t len)
 +{
 +    const unsigned char *p;
++    size_t i, n;
 +
-+    for (p = ids + 1; p + OSSL_MGT_ID_LEN + OSSL_MGT_SHA256_LEN <= ids + len; p += OSSL_MGT_ID_LEN)
++    if (len < 1 + OSSL_MGT_ID_LEN + OSSL_MGT_SHA256_LEN)
++        return 1;
++    n = (len - 1 - OSSL_MGT_SHA256_LEN) / OSSL_MGT_ID_LEN;
++    for (i = 0; i < n; i++) {
++        p = ids + 1 + i * OSSL_MGT_ID_LEN;
 +        if (ossl_mgt_deny_has(&mgt_deny, p, p + OSSL_MGT_SHA256_LEN,
 +                p + OSSL_MGT_SHA256_LEN + OSSL_MGT_SHA1_LEN, NULL))
 +            return 1;
++    }
 +    return 0;
 +}
 +
@@ -161,7 +170,7 @@
  {
      int state = ossl_x509_mavergreen_trust_state();
      char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32];
-@@ -444,8 +545,10 @@
+@@ -444,8 +554,10 @@
          if (!same)
              return -1;
      }
@@ -244,14 +253,22 @@
      ret = i2d_SSL_SESSION_ASN1(&as, pp);
      OPENSSL_free(peer_rpk.data);
      return ret;
-@@ -419,6 +434,17 @@
+@@ -334,6 +349,10 @@
+ 
+     X509_free(ret->peer);
+     ret->mgt_checked = 0;
++    /* 0008: no identities beside the new peer until they are read below, whatever fails first */
++    OPENSSL_free(ret->mgt_ids);
++    ret->mgt_ids = NULL;
++    ret->mgt_ids_len = 0;
+     ret->peer = as->peer;
+     as->peer = NULL;
+ 
+@@ -419,6 +438,14 @@
          ret->ticket_appdata_len = 0;
      }
  
 +    /* 0008: identities that are not whole read as none: such a session takes a full handshake */
-+    OPENSSL_free(ret->mgt_ids);
-+    ret->mgt_ids = NULL;
-+    ret->mgt_ids_len = 0;
 +    if (as->mgt_ids != NULL && as->mgt_ids->length > 0
 +        && ossl_x509_mavergreen_session_ids_ok(as->mgt_ids->data, (size_t)as->mgt_ids->length)) {
 +        ret->mgt_ids = as->mgt_ids->data;
@@ -373,16 +390,25 @@
  }
 --- a/ssl/statem/statem_clnt.c
 +++ b/ssl/statem/statem_clnt.c
-@@ -1200,7 +1200,7 @@
+@@ -1198,9 +1198,15 @@
+         int verified = s->verify_mode != SSL_VERIFY_NONE || sctx->app_verify_callback != NULL;
+         int pin = !verified && s->verify_callback != NULL;
  
++        /*
++         * 0008: a callback's session (node's: SSL_VERIFY_NONE, a callback that lets every error
++         * pass) that is not marked checked in this process, a serialized one, has its whole chain
++         * re-checked by the identities it carries, as a verified one does: its cached leaf is not
++         * its chain.
++         */
          mgt = ossl_x509_mavergreen_full_handshake(
-             (verified && !sess->mgt_checked) || (pin && sess->peer == NULL),
+-            (verified && !sess->mgt_checked) || (pin && sess->peer == NULL),
 -            pin ? sess->peer : NULL);
++            ((verified || pin) && !sess->mgt_checked) || (pin && sess->peer == NULL),
 +            pin ? sess->peer : NULL, sess->mgt_ids, sess->mgt_ids_len);
          if (mgt < 0) {
              SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
                  "%s", OSSL_MGT_CHANGED_TEXT);
-@@ -2201,6 +2201,16 @@
+@@ -2201,6 +2207,16 @@
      s->session->peer = x;
      /* openssl-35: a clean verification, or ca-certs' own check of the chain (0007) */
      s->session->mgt_checked = i > 0 && (s->verify_result == X509_V_OK || s->mgt_chain_checked);

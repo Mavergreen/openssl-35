@@ -130,7 +130,8 @@ This reader also supports format 3 for hostname-specific denials.
   in this process (0007 says what counts as checked). A serialized session loses that marker. It
   resumes only by the identities 0008 records in it, re-checked against the deny list held now,
   and with none it needs a fresh chain. Under global rules, a client using `SSL_VERIFY_NONE` with an
-  ordinary verification callback rechecks the cached leaf before resuming. Behind an application
+  ordinary verification callback rechecks the cached leaf before resuming a session checked in this
+  process; a serialized one, like a verified client's, resumes only through 0008. Behind an application
   certificate verifier, 0007 says when a session may resume, and 0008 when a serialized one may.
   A new generation with a different format or deny file blocks attempted resumption until restart.
   Ordinary full handshakes still use the process snapshot.
@@ -263,6 +264,11 @@ This reader also supports format 3 for hostname-specific denials.
   resuming, client or server, a session without 0007's marker that carries them resumes when the
   store is sound, no scoped rule exists (scoped rules still need a full handshake), and no global
   rule now matches any of them. Otherwise it takes a full handshake, which refuses a denied chain.
+  That holds for a client under a verification callback with `SSL_VERIFY_NONE` too (node's own
+  mode, `crypto_tls.cc`), whose serialized session 0002 let resume on its cached leaf alone (a
+  check 0002 added in 3.5.10-mavericks.15; before it, nothing): a new list denying its intermediate
+  did not stop it, measured on .20. A client with `SSL_VERIFY_NONE` and no callback still resumes
+  unchecked, as its full handshake accepts a denied chain too.
   `d2i_SSL_SESSION` drops the field when its format, length or SHA-256 is wrong, so damaged bytes
   read as none. A decoder without the field refuses the whole session: stock OpenSSL 3.5.5 and
   openssl35 3.5.10-mavericks.20, measured, fail `d2i_SSL_SESSION` with `wrong tag`. node then sets
@@ -272,8 +278,8 @@ This reader also supports format 3 for hostname-specific denials.
   encrypted and authenticated under the server's key. A patch of its own, not more of 0007: 0007 is
   the in-process marker, and this is a session format, which an OpenSSL bump may reach on its own.
   CONSUMER.md: "re-checks the session's peer chain against the deny list it holds now".
-  `tests/trust-consumer-test.sh`, at TLS 1.2 and 1.3, client and server, verified or not
-  (`serial-*`), saves a session and resumes it in a fresh process under the same deny list and
+  `tests/trust-consumer-test.sh`, at TLS 1.2 and 1.3, client and server, verified or not, and
+  the client in node's mode as well (`serial-*`), saves a session and resumes it in a fresh process under the same deny list and
   under one naming nothing in the chain. It refuses one whose intermediate a new list denies by
   sha256, sha1 or tbs-sha256, or whose leaf is denied, and takes a full handshake under a scoped
   rule. In one process it resumes through a server's external cache, and takes a full handshake

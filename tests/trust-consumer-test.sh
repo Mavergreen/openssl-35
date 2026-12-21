@@ -293,7 +293,8 @@ for version in 1.2 1.3; do
   # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session that leaves
   #       the process as bytes (node's session API: i2d, then d2i and SSL_set_session) carries the
   #       identity of each certificate ca-certs checked in the peer's chain. It resumes, client and
-  #       server, verified or not, in a fresh process under the same deny list or one naming nothing
+  #       server, verified or not, and the client in node's mode (SSL_VERIFY_NONE with a callback
+  #       that returns 1) too, in a fresh process under the same deny list or one naming nothing
   #       in the chain; under one naming the intermediate by sha256, sha1 or tbs-sha256 it is
   #       refused, as it is under a host-scoped rule. Bytes without those identities, or with them
   #       cut short, changed, empty or in a format 0008 does not know, take a full handshake, or do
@@ -311,7 +312,8 @@ for version in 1.2 1.3; do
   echo "sha256 $ihash" > "$base-sha256/deny"
   echo "sha1 $ihash1" > "$base-sha1/deny"
   echo "tbs-sha256 $itbs" > "$base-tbs-sha256/deny"
-  for mode in serial-client serial-client-unverified serial-server serial-server-unverified; do
+  for mode in serial-client serial-client-unverified serial-client-node serial-client-node-unverified \
+    serial-server serial-server-unverified; do
     serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
     ln -sfn "$base" "$W/ca-certs/var/trust/system/current"
     serial save || fail "TLS $version $mode: no session to save"

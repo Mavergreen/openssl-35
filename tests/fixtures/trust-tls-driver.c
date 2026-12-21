@@ -504,9 +504,11 @@ static int resume_client(SSL_CTX *client, const char *fd, const char *hex)
  * spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- the bytes carry the
  * identity of each certificate ca-certs checked in the peer's chain (0008). A resumption re-checks
  * those identities against the deny list the process holds now.
- * serial-client and serial-client-unverified: the client verifies the server's CHAIN against ROOT,
- * or, unverified, trusts nothing and runs a callback that lets every error pass (node's
- * rejectUnauthorized: false). The client's session is the bytes.
+ * serial-client and serial-client-unverified: the client verifies the server's CHAIN against ROOT
+ * (SSL_VERIFY_PEER), or, unverified, trusts nothing and runs a callback that lets every error pass.
+ * serial-client-node and serial-client-node-unverified: node's own client, SSL_VERIFY_NONE with a
+ * callback that returns 1 and no application verifier (node v24 crypto_tls.cc), with ROOT trusted
+ * or nothing trusted (rejectUnauthorized: false). The client's session is the bytes.
  * serial-server and serial-server-unverified: the server verifies the client's CHAIN the same way.
  * The server's session is the bytes: a ticket in save and its fresh-process phases (the keys are
  * the same in every process), or its external cache in the one-process phases (node's newSession
@@ -758,6 +760,8 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
     SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
     SSL_CTX_set_verify(v, SSL_VERIFY_PEER | (verifier_is_server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0),
         unverified ? let_pass : NULL);
+    if (strstr(mode, "-node") != NULL)
+        SSL_CTX_set_verify(client, SSL_VERIFY_NONE, let_pass);
     if (unverified)
         SSL_CTX_set_cert_store(v, X509_STORE_new());
     if ((!unverified && !SSL_CTX_load_verify_locations(v, root, NULL))
