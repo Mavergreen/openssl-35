@@ -216,7 +216,9 @@ This reader also supports format 3 for hostname-specific denials.
   resumes only where a full handshake now would not refuse its peer's chain as denied.
   **Policy** (`ossl_x509_mavergreen_resume_policy`), asked only where a rebuild would be (below),
   decided before anything about the session is read, in this order: a broken store needs a full
-  handshake; ca-certs is read again for the uid the snapshot was chosen for, and if it now reads
+  handshake; ca-certs is read again at the root and for the uid the snapshot was chosen for (a
+  ca-certs moved away is not replaced by `/usr/local/mavergreen/ca-certs`, another installation,
+  where the prefix would now fall back), and if it now reads
   absent, broken or unreadable after a present load (a process that chrooted, entered a sandbox or
   dropped its uid, as Postfix's smtp(8) does) nothing proves a change, so the session takes a full
   handshake on the snapshot, never a refusal (after an absent load it resumes, as there is nothing

@@ -8,7 +8,7 @@
  #include <openssl/x509.h>
  #include <openssl/x509_vfy.h>
  #include "internal/common.h"
-@@ -50,6 +51,13 @@
+@@ -50,6 +51,14 @@
  static MGT_ANCHOR *mgt_anchors = NULL;
  static size_t mgt_n_anchors = 0;
  static OSSL_MGT_DENY mgt_deny;
@@ -16,13 +16,14 @@
 +static char mgt_dir[PATH_MAX];
 +/* openssl-35 (0007): the uid mgt_load chose mgt_dir for, so resume_policy asks the same question */
 +static unsigned long mgt_uid;
++static char mgt_rootdir[PATH_MAX];
 +static char *mgt_deny_bytes;
 +static size_t mgt_deny_len;
 +static int mgt_format;
  
  /*
   * openssl-35: the broken store's "<path>: <reason>", as mgt_say printed it, for a TLS refusal.
-@@ -202,6 +210,7 @@
+@@ -202,6 +211,7 @@
      mgt_anchors = NULL;
      mgt_n_anchors = 0;
      ossl_mgt_deny_free(&mgt_deny);
@@ -30,17 +31,18 @@
  }
  
  DEFINE_RUN_ONCE_STATIC(mgt_load)
-@@ -213,7 +222,8 @@
+@@ -213,7 +223,9 @@
      int format = 0;
  
      mgt_root(root, sizeof(root));
 -    switch (ossl_mgt_choose_dir(root, (unsigned long)getuid(), dir, sizeof(dir))) {
++    OPENSSL_strlcpy(mgt_rootdir, root, sizeof(mgt_rootdir));
 +    mgt_uid = (unsigned long)getuid();
 +    switch (ossl_mgt_choose_dir(root, mgt_uid, dir, sizeof(dir))) {
      case OSSL_MGT_ABSENT:
  #if defined(__APPLE__) && !defined(OPENSSL_NO_STDIO)
          fprintf(stderr, "openssl35: ca-certs is not installed (no %s/var/trust); using OpenSSL's default trust\n", root);
-@@ -241,6 +251,11 @@
+@@ -241,6 +253,11 @@
          else
              switch (ossl_mgt_deny_parse(buf, len, format, &mgt_deny)) {
              case 1:
@@ -52,7 +54,7 @@
                  break;
              case 0:
                  why = "is malformed";
-@@ -400,6 +415,200 @@
+@@ -400,6 +417,200 @@
  }
  
  /*
@@ -72,19 +74,19 @@
 + *    be denied: the session resumes, as upstream's does.
 + *  - OSSL_MGT_RESUME_REBUILD: global rules only. The session resumes only if its chain, rebuilt
 + *    now from what the peer sent, denies nothing.
-+ * A broken store and scoped rules are decided before the no-rule fast path. The uid is the one
-+ * mgt_load used, so a process that dropped its uid asks about the same directory it read.
++ * A broken store and scoped rules are decided before the no-rule fast path. The root and the uid
++ * are the ones mgt_load used, so a process that dropped its uid, or whose ca-certs moved away (where
++ * mgt_root would now answer MGT_ROOT, another installation), asks about the same directory it read.
 + */
 +int ossl_x509_mavergreen_resume_policy(void)
 +{
 +    int state = ossl_x509_mavergreen_trust_state(), same;
-+    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32], *buf = NULL;
++    char dir[PATH_MAX], path[PATH_MAX + 32], *buf = NULL;
 +    size_t len;
 +
 +    if (state == OSSL_MGT_BROKEN)
 +        return OSSL_MGT_RESUME_FULL;
-+    mgt_root(root, sizeof(root));
-+    if (ossl_mgt_choose_dir(root, mgt_uid, dir, sizeof(dir)) != OSSL_MGT_PRESENT)
++    if (ossl_mgt_choose_dir(mgt_rootdir, mgt_uid, dir, sizeof(dir)) != OSSL_MGT_PRESENT)
 +        return state == OSSL_MGT_ABSENT ? OSSL_MGT_RESUME_OK : OSSL_MGT_RESUME_FULL;
 +    if (state == OSSL_MGT_ABSENT)
 +        return OSSL_MGT_RESUME_CHANGED;
