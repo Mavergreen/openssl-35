@@ -1,0 +1,1 @@
+A program that resumes TLS sessions, as node does, resumes them as upstream OpenSSL would, unless their certificates, checked again against ca-certs now, include a denied one.

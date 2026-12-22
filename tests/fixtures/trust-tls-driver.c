@@ -401,11 +401,11 @@ static int server_changed(SSL_CTX *client, SSL_CTX *server, const char *cert, co
 /*
  * The server's side of resuming a client certificate it accepted without verifying it (self-signed,
  * nothing trusted, a callback that lets every error pass), under global rules that deny nothing
- * here: server-unverified resumes, as upstream does (ca-certs checked the chain); so does
- * server-unverified-app, whose application verifier leaves a clean result (APP 1); but
- * server-unverified-app-error's verifier runs no check and leaves an error (APP 2), so it takes a
- * full handshake. The session stays in the server's cache (SSL_OP_NO_TICKET), or, with TICKETS
- * (the -ticket modes), goes out as a ticket, a serialized session, with the same outcome (0008).
+ * here: each resumes, as upstream's does, since the chain rebuilt on resuming denies nothing (0007):
+ * server-unverified; server-unverified-app, whose application verifier leaves a clean result (APP
+ * 1); and server-unverified-app-error, whose verifier runs no check and leaves an error (APP 2).
+ * The session stays in the server's cache (SSL_OP_NO_TICKET), or, with TICKETS (the -ticket modes),
+ * goes out as a ticket, a serialized session, with the same outcome.
  */
 static int server_resume(SSL_CTX *client, SSL_CTX *server, const char *cert, const char *key,
     int app, int tickets)
@@ -445,7 +445,7 @@ static int server_resume(SSL_CTX *client, SSL_CTX *server, const char *cert, con
             || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
             goto end;
         if (round == 1) {
-            ok = SSL_session_reused(s) == (app != 2);
+            ok = SSL_session_reused(s) == 1;
             break;
         }
         if ((session = SSL_get1_session(c)) == NULL || !SSL_SESSION_is_resumable(session))
@@ -498,14 +498,28 @@ static int resume_client(SSL_CTX *client, const char *fd, const char *hex)
     return 1;
 }
 
+static X509 *read_pem(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    X509 *x = f != NULL ? PEM_read_X509(f, NULL, NULL, NULL) : NULL;
+
+    if (f != NULL)
+        fclose(f);
+    return x;
+}
+
 /*
  * serial-*: a session that leaves the process as bytes and comes back, the way node's TLS API
  * gives an application its session (i2d) and takes it back (d2i, then SSL_set_session).
  * spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- the bytes carry the
- * identity of each certificate ca-certs checked in the peer's chain (0008). A resumption re-checks
- * those identities against the deny list the process holds now.
- * serial-client and serial-client-unverified: the client verifies the server's CHAIN against ROOT
- * (SSL_VERIFY_PEER), or, unverified, trusts nothing and runs a callback that lets every error pass.
+ * certificates the peer sent after its leaf (0007, [100]), and a resumption rebuilds the chain from
+ * them with the store and the deny list the process holds now.
+ * serial-client and serial-client-unverified: the client verifies the server's CHAIN, [L,I], against
+ * ROOT (SSL_VERIFY_PEER), or, unverified, trusts nothing and runs a callback that lets every error
+ * pass, so that its chain stops at I. -partial is unverified, and the fresh process's store gains
+ * ROOT. -anchor and -partial-anchor are unverified too, with I in the saving process's store, an
+ * explicitly trusted anchor or a plain certificate under X509_V_FLAG_PARTIAL_CHAIN, and ROOT
+ * alone in the fresh process's.
  * serial-client-node and serial-client-node-unverified: node's own client, SSL_VERIFY_NONE with a
  * callback that returns 1 and no application verifier (node v24 crypto_tls.cc), with ROOT trusted
  * or nothing trusted (rejectUnauthorized: false). The client's session is the bytes.
@@ -513,17 +527,28 @@ static int resume_client(SSL_CTX *client, const char *fd, const char *hex)
  * The server's session is the bytes: a ticket in save and its fresh-process phases (the keys are
  * the same in every process), or its external cache in the one-process phases (node's newSession
  * and resumeSession events).
- * PHASE: save writes the client's session to FILE. resume, full, refuse and refuse-leaf read FILE in
- * a fresh process and expect a resumption, a full handshake, or a refusal naming the denied
- * intermediate (depth 1) or leaf (depth 0).
+ * PHASE: save writes the client's session to FILE. resume, full, refuse, refuse-leaf and
+ * refuse-root read FILE in a fresh process and expect a resumption, a full handshake, or a refusal
+ * naming the denied intermediate (depth 1), leaf (depth 0) or root (depth 2).
  * The one-process phases: cache keeps the bytes as they are and expects a resumption. Each of these
- * expects a full handshake: strip (no field, as an openssl35 before 0008 writes); flip (a digest's
- * byte changed); and, with the field's SHA-256 recomputed so that only its shape is wrong,
- * truncate (a certificate one byte short), version (a format 0008 does not know) and empty (no
- * certificate). cut (the bytes end inside the field) expects bytes that do not decode. A client
- * decodes each into the session object it had, field and all (d2i's reuse of *a).
+ * expects a full handshake, as no evidence: strip (no field, as an openssl35 before 3.5.10-mavericks.21 writes);
+ * flip (a certificate's byte changed, so the checksum fails); and, with the field's SHA-256
+ * recomputed so that only its shape is wrong: truncate (the last certificate one byte short),
+ * version (format 3), format1 (a format-1 field, the digests 3.5.10-mavericks.21 wrote),
+ * empty (no count), count-more and count-less (a count one off), count-over (eleven whole copies
+ * of the first certificate, past OSSL_MGT_CHAIN_MAX), garbage (the first certificate's DER tag
+ * changed), trail (the first certificate's entry one byte longer than its DER, a zero byte after it)
+ * and der-over (the certificate in $MGT_BIG, past OSSL_MGT_CHAIN_MAX_DER). cut (the bytes
+ * end inside the field) expects bytes that do not decode. A client decodes each into the session
+ * object it had, field and all (d2i's reuse of *a).
  */
 static const char *serial_phase;
+/* PHASE-ok: PHASE's edit, but expecting a resumption (under a list with no rule, nothing is asked) */
+static int serial_resumes;
+static char serial_phase_buf[32];
+/* chain-client-dane: the leaf, as a DANE-EE(3) Cert(0) Full(0) TLSA record's data */
+static unsigned char *dane_tlsa;
+static int dane_tlsa_len;
 static unsigned char *cache_der;
 static long cache_len;
 static int cache_undecodable;
@@ -568,21 +593,41 @@ static long der_put_len(unsigned char *out, long len)
         out[1] = (unsigned char)len;
         return 2;
     }
-    out[0] = 0x82;
-    out[1] = (unsigned char)(len >> 8);
-    out[2] = (unsigned char)len;
-    return 3;
+    if (len < 0x10000) {
+        out[0] = 0x82;
+        out[1] = (unsigned char)(len >> 8);
+        out[2] = (unsigned char)len;
+        return 3;
+    }
+    out[0] = 0x83;
+    out[1] = (unsigned char)(len >> 16);
+    out[2] = (unsigned char)(len >> 8);
+    out[3] = (unsigned char)len;
+    return 4;
+}
+
+/* The DER of the certificate in $MGT_BIG, for der-over; NULL without it. */
+static unsigned char *big_der(long *len)
+{
+    const char *path = getenv("MGT_BIG");
+    X509 *x = path != NULL ? read_pem(path) : NULL;
+    unsigned char *der = NULL;
+
+    *len = x != NULL ? i2d_X509(x, &der) : 0;
+    X509_free(x);
+    return *len > 0 ? der : NULL;
 }
 
 /*
- * The session DER with 0008's field ([100], an OCTET STRING) edited as PHASE says, or NULL when it
- * holds no such field. The field's contents are a format byte, 84 bytes per certificate (sha256,
- * sha1, tbs-sha256) and a SHA-256 of what precedes it; flip changes the last certificate's last byte.
+ * The session DER with 0007's field ([100], an OCTET STRING) edited as PHASE says, or NULL when it
+ * holds no such field. The field's contents (format 2) are the format byte, a count, per
+ * certificate a 3-byte length and its DER, then a SHA-256 of what precedes it.
  */
 static unsigned char *edit_session(const unsigned char *der, long n, long *outlen)
 {
     long hdr, len, ohdr, olen, at, field = -1, fhdr = 0, flen = 0, ihdr, ilen, dlen, m = 0, flen2;
-    unsigned char *out, *data;
+    long first, bign = 0, k;
+    unsigned char *out, *data, *big = NULL;
     unsigned char lb[4];
 
     if (n < 1 || der[0] != 0x30 || !der_header(der, n, &ohdr, &olen))
@@ -597,35 +642,76 @@ static unsigned char *edit_session(const unsigned char *der, long n, long *outle
         }
     }
     if (field < 0 || der[field + fhdr] != 0x04
-        || !der_header(der + field + fhdr, flen, &ihdr, &ilen) || ilen < 34)
+        || !der_header(der + field + fhdr, flen, &ihdr, &ilen) || ilen < 2 + 3 + 32)
         return NULL;
-    if ((out = OPENSSL_malloc((size_t)n + 16)) == NULL)
+    if (strcmp(serial_phase, "der-over") == 0 && (big = big_der(&bign)) == NULL)
         return NULL;
+    /* room for the edited field: eleven copies of a certificate, or $MGT_BIG */
+    if ((out = OPENSSL_malloc((size_t)(n + 16 + 12 * ilen + bign))) == NULL
+        || (data = OPENSSL_malloc((size_t)(12 * ilen + bign + 64))) == NULL) {
+        OPENSSL_free(out);
+        OPENSSL_free(big);
+        return NULL;
+    }
     if (strcmp(serial_phase, "cut") == 0) {
         memcpy(out, der, (size_t)field + 3);
         *outlen = field + 3;
+        OPENSSL_free(data);
         return out;
     }
-    if ((data = OPENSSL_memdup(der + field + fhdr + ihdr, (size_t)ilen)) == NULL) {
-        OPENSSL_free(out);
-        return NULL;
-    }
+    memcpy(data, der + field + fhdr + ihdr, (size_t)ilen);
     dlen = ilen;
+    /* the first certificate's entry: its 3-byte length and DER */
+    first = 3 + (((long)data[2] << 16) | ((long)data[3] << 8) | data[4]);
     if (strcmp(serial_phase, "flip") == 0) {
         data[dlen - 33] ^= 1;
     } else if (strcmp(serial_phase, "strip") != 0) {
-        if (strcmp(serial_phase, "truncate") == 0)
+        if (strcmp(serial_phase, "truncate") == 0) {
             memmove(data + dlen - 33, data + dlen - 32, 32);
-        dlen = strcmp(serial_phase, "truncate") == 0 ? dlen - 1
-            : strcmp(serial_phase, "empty") == 0 ? 33 : dlen;
-        if (strcmp(serial_phase, "version") == 0)
-            data[0] = 2;
+            dlen--;
+        } else if (strcmp(serial_phase, "empty") == 0) {
+            dlen = 33;
+        } else if (strcmp(serial_phase, "version") == 0) {
+            data[0] = 3;
+        } else if (strcmp(serial_phase, "format1") == 0) {
+            data[0] = 1;
+            memset(data + 1, 0, 84);
+            dlen = 1 + 84 + 32;
+        } else if (strcmp(serial_phase, "count-more") == 0) {
+            data[1]++;
+        } else if (strcmp(serial_phase, "count-less") == 0) {
+            data[1]--;
+        } else if (strcmp(serial_phase, "count-over") == 0) {
+            for (k = 1; k < 11; k++)
+                memcpy(data + 2 + k * first, data + 2, (size_t)first);
+            data[1] = 11;
+            dlen = 2 + 11 * first + 32;
+        } else if (strcmp(serial_phase, "garbage") == 0) {
+            data[5] ^= 1;
+        } else if (strcmp(serial_phase, "trail") == 0) {
+            memmove(data + 2 + first + 1, data + 2 + first, (size_t)(dlen - 2 - first));
+            data[2 + first] = 0;
+            dlen++;
+            k = first - 3 + 1;
+            data[2] = (unsigned char)(k >> 16);
+            data[3] = (unsigned char)(k >> 8);
+            data[4] = (unsigned char)k;
+        } else if (strcmp(serial_phase, "der-over") == 0) {
+            data[1] = 1;
+            data[2] = (unsigned char)(bign >> 16);
+            data[3] = (unsigned char)(bign >> 8);
+            data[4] = (unsigned char)bign;
+            memcpy(data + 5, big, (size_t)bign);
+            dlen = 5 + bign + 32;
+        }
         if (!EVP_Digest(data, (size_t)dlen - 32, data + dlen - 32, NULL, EVP_sha256(), NULL)) {
             OPENSSL_free(data);
             OPENSSL_free(out);
+            OPENSSL_free(big);
             return NULL;
         }
     }
+    OPENSSL_free(big);
     /* The children before the field, the field rebuilt (none for strip), the children after it. */
     m = 0;
     memcpy(out + 8, der + ohdr, (size_t)(field - ohdr));
@@ -648,6 +734,7 @@ static unsigned char *edit_session(const unsigned char *der, long n, long *outle
     out[8 - hdr] = 0x30;
     der_put_len(out + 9 - hdr, m);
     memmove(out, out + 8 - hdr, (size_t)(hdr + m));
+    (void)lb;
     *outlen = hdr + m;
     return out;
 }
@@ -698,26 +785,43 @@ static int serial_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session, 
     int i, ok = 0;
     char byte;
 
-    if (c == NULL || s == NULL || !BIO_new_bio_pair(&a, 0, &b, 0))
+    /* buffers that hold a whole certificate message, past 64 KB for the big case */
+    if (c == NULL || s == NULL || !BIO_new_bio_pair(&a, 262144, &b, 262144))
         goto end;
     SSL_set_bio(c, a, a);
     SSL_set_bio(s, b, b);
     SSL_set_connect_state(c);
     SSL_set_accept_state(s);
-    if (*session != NULL && !SSL_set_session(c, *session))
+    if ((*session != NULL && !SSL_set_session(c, *session))
+        || (dane_tlsa != NULL && (SSL_dane_enable(c, "allowed.test") <= 0
+                || SSL_dane_tlsa_add(c, 3, 0, 0, dane_tlsa, (size_t)dane_tlsa_len) <= 0)))
         goto end;
-    for (i = 0; i < 32 && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++) {
+    for (i = 0; i < 256 && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++) {
         if (!step(c) || !step(s)) {
             ok = expect < 0 && names_refusal(strcmp(serial_phase, "refuse-leaf") == 0
                     ? "denied by ca-certs: certificate at depth 0, sha256 "
+                    : strcmp(serial_phase, "refuse-root") == 0
+                    ? "denied by ca-certs: certificate at depth 2, sha256 "
+                    : strcmp(serial_phase, "refuse-3") == 0
+                    ? "denied by ca-certs: certificate at depth 3, sha256 "
+                    : strcmp(serial_phase, "broken") == 0 ? "ca-certs store is broken"
                     : "denied by ca-certs: certificate at depth 1, sha256 ")
                 && !SSL_session_reused(c) && !SSL_session_reused(s);
             goto end;
         }
     }
-    if (i == 32 || expect < 0 || SSL_session_reused(c) != expect || SSL_session_reused(s) != expect
+    if (i == 256 || expect < 0 || SSL_session_reused(c) != expect || SSL_session_reused(s) != expect
         || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
         goto end;
+    /*
+     * DANE: a full handshake matches the leaf (depth 0); a resumption verifies nothing, so it reports
+     * no match, as upstream's does: the rebuild leaves the connection's DANE state as it found it.
+     */
+    if (dane_tlsa != NULL && SSL_get0_dane_authority(c, NULL, NULL) != (expect ? -1 : 0)) {
+        fprintf(stderr, "%s %s: DANE authority %d\n", mode, serial_phase,
+            SSL_get0_dane_authority(c, NULL, NULL));
+        goto end;
+    }
     SSL_SESSION_free(*session);
     *session = SSL_get1_session(c);
     if (*session == NULL || !SSL_SESSION_is_resumable(*session))
@@ -740,8 +844,15 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
 {
     const char *chain = argv[3], *key = argv[4], *root = argv[5], *file = argv[6];
     int verifier_is_server = strncmp(mode, "serial-server", 13) == 0;
-    int unverified = strstr(mode, "-unverified") != NULL;
+    /* -partial: unverified, and the store gains ROOT, I's issuer, in the fresh process */
+    int partial = strstr(mode, "-partial") != NULL && strstr(mode, "-partial-anchor") == NULL;
+    /* -anchor, -partial-anchor: I anchors the saving process's store; ROOT alone the fresh one's */
+    int anchor = strstr(mode, "-anchor") != NULL;
+    /* -none: a client with SSL_VERIFY_NONE and no callback, whose full handshake refuses nothing */
+    int none = strstr(mode, "-none") != NULL;
+    int unverified = strstr(mode, "-unverified") != NULL || partial || anchor || none;
     int fresh = strcmp(serial_phase, "resume") == 0 || strcmp(serial_phase, "full") == 0
+        || strcmp(serial_phase, "broken") == 0
         || strncmp(serial_phase, "refuse", 6) == 0;
     int one = !fresh && strcmp(serial_phase, "save") != 0;
     int ok = 0, expect;
@@ -762,6 +873,8 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
         unverified ? let_pass : NULL);
     if (strstr(mode, "-node") != NULL)
         SSL_CTX_set_verify(client, SSL_VERIFY_NONE, let_pass);
+    if (none)
+        SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
     if (unverified)
         SSL_CTX_set_cert_store(v, X509_STORE_new());
     if ((!unverified && !SSL_CTX_load_verify_locations(v, root, NULL))
@@ -772,6 +885,17 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
         || (verifier_is_server && (!SSL_CTX_use_certificate_chain_file(client, chain)
                 || !SSL_CTX_use_PrivateKey_file(client, key, SSL_FILETYPE_PEM))))
         return 0;
+    if (anchor && !fresh) {
+        STACK_OF(X509) *sent = NULL;
+        X509 *inter;
+
+        if (!SSL_CTX_get0_chain_certs(verifier_is_server ? client : server, &sent)
+            || (inter = sk_X509_value(sent, 0)) == NULL || !X509_STORE_add_cert(SSL_CTX_get_cert_store(v), inter)
+            || (strstr(mode, "-partial-anchor") != NULL
+                ? !X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(v), X509_V_FLAG_PARTIAL_CHAIN)
+                : !X509_add1_trust_object(inter, OBJ_nid2obj(NID_anyExtendedKeyUsage))))
+            return 0;
+    }
     if (verifier_is_server && one) {
         SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
         SSL_CTX_set_session_cache_mode(server, SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_INTERNAL);
@@ -779,14 +903,23 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
         SSL_CTX_sess_set_get_cb(server, get_session);
     }
     if (fresh) {
-        if ((f = fopen(file, "r")) == NULL || (hex = OPENSSL_zalloc(65536)) == NULL
-            || fgets(hex, 65536, f) == NULL || (der = OPENSSL_malloc(32768)) == NULL)
+        if ((f = fopen(file, "r")) == NULL || (hex = OPENSSL_zalloc(262144)) == NULL
+            || fgets(hex, 262144, f) == NULL || (der = OPENSSL_malloc(131072)) == NULL)
             goto end;
-        for (len = 0; len < 32768 && sscanf(hex + 2 * len, "%2x", &x) == 1; len++)
+        for (len = 0; len < 131072 && sscanf(hex + 2 * len, "%2x", &x) == 1; len++)
             der[len] = (unsigned char)x;
         in = der;
         if ((session = d2i_SSL_SESSION(NULL, &in, len)) == NULL)
             goto end;
+        if (partial || anchor) {
+            X509 *issuer = read_pem(root);
+
+            ok = issuer != NULL && X509_STORE_add_cert(SSL_CTX_get_cert_store(v), issuer);
+            X509_free(issuer);
+            if (!ok)
+                goto end;
+            ok = 0;
+        }
         expect = strcmp(serial_phase, "resume") == 0 ? 1 : strcmp(serial_phase, "full") == 0 ? 0 : -1;
         ok = serial_pair(client, server, &session, expect);
         goto end;
@@ -826,7 +959,7 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
         fprintf(stderr, "%s %s: no session, or no [100] field, reached the cache\n", mode, serial_phase);
         goto end;
     }
-    ok = serial_pair(client, server, &session, strcmp(serial_phase, "cache") == 0)
+    ok = serial_pair(client, server, &session, strcmp(serial_phase, "cache") == 0 || serial_resumes)
         && (!verifier_is_server || cache_undecodable == (strcmp(serial_phase, "cut") == 0));
  end:
     if (f != NULL)
@@ -835,6 +968,250 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
     OPENSSL_free(der);
     OPENSSL_free(cache_der);
     SSL_SESSION_free(session);
+    return ok;
+}
+
+/*
+ * chain-client-CASE and chain-server-CASE: spec: ca-certs CONSUMER.md, "Resuming a TLS session is a
+ * verification" -- a session resumes only where a full handshake now would not refuse its chain as
+ * denied: resuming rebuilds the chain from what the peer sent, with the store as it is now (0007).
+ * The verifier is a client in node's mode (SSL_VERIFY_NONE, a callback that lets every error pass)
+ * or a server under such a callback, both trusting nothing, unless CASE says otherwise. CHAIN is
+ * [L,I], I issued by ROOT (R).
+ * Routes by which the store comes to complete the chain past a certificate the deny list names,
+ * each expecting no resumption and a refusal naming that certificate's depth:
+ *  - add, capath, ctx: the peer sends [L,I]; R, which the list names, reaches the store by
+ *    X509_STORE_add_cert, a hashed file in the store's CApath directory, or another SSL_CTX whose
+ *    store holds it and which takes the session (a client's SSL_set_session, a server's ticket under
+ *    the same keys). add-flag is add under X509_V_FLAG_PARTIAL_CHAIN, where I, from the peer,
+ *    anchors nothing. twice is add after the session has resumed once, so that the session tried
+ *    is the one a resumption left.
+ *  - cross: the peer sends [L,I,R], R self-signed and untrusted; the store gains R' ($MGT_XCROSS:
+ *    R's subject and key, issued by Y) and Y ($MGT_XROOT), which the list names. Trusted-first
+ *    builds [L,I,R',Y], so the refusal names depth 3.
+ *  - verified: the verifier trusts R and verifies (SSL_VERIFY_PEER, no callback), so the session
+ *    verified clean; the store gains I' ($MGT_XINTER: I's subject and key, issued by Y) and Y.
+ *    Trusted-first builds [L,I',Y].
+ *  - anchor-ctx, partial-anchor-ctx: a session verified to I as an anchor (as the anchor and
+ *    partial-anchor controls) moves to another SSL_CTX whose store holds R alone, with no flag.
+ * Controls that resume, under a list naming nothing in the chain, each verified for a host the leaf
+ * does not name, so the verify result is an error: complete (the peer sends [L,I,R]), anchor (I in
+ * the store, explicitly trusted, as ca-certs anchors a certificate that is not self-signed),
+ * partial-anchor (I in the store, plain, under X509_V_FLAG_PARTIAL_CHAIN), and ten (the peer sends
+ * ten certificates after its leaf, OSSL_MGT_CHAIN_MAX). dane (client only, under a list naming I):
+ * a DANE-EE(3) record for the leaf, so that a full handshake checks the leaf alone; so does the
+ * rebuild, and the session resumes.
+ * Bounds, each expecting a full handshake: long (eleven certificates after the leaf) and big (I, R,
+ * then $MGT_BIG, past OSSL_MGT_CHAIN_MAX_DER), whose sent chains a session does not keep.
+ * pha (server, TLS 1.3): the server asks for the client's certificate after the handshake
+ * (post-handshake auth) and issues a new ticket. That ticket resumes, the certificate with it, and
+ * the ticket the resumption issued is tried once R has reached the store: a full handshake, which
+ * asks for no certificate.
+ */
+static int chain_verifier(SSL_CTX *ctx, int on_server, const char *chain, const char *key,
+    const unsigned char *keys)
+{
+    if (on_server) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, let_pass);
+        return SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"t", 1)
+            && SSL_CTX_set_tlsext_ticket_keys(ctx, (unsigned char *)keys, 80)
+            && SSL_CTX_use_certificate_chain_file(ctx, chain)
+            && SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM);
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, let_pass);
+    return SSL_CTX_set_min_proto_version(ctx, strcmp(version_arg, "1.2") == 0 ? TLS1_2_VERSION
+               : TLS1_3_VERSION)
+        && SSL_CTX_set_max_proto_version(ctx, strcmp(version_arg, "1.2") == 0 ? TLS1_2_VERSION
+               : TLS1_3_VERSION);
+}
+
+/*
+ * One pha round: a handshake that resumes (EXPECT 1) or not (0); with AUTH, then post-handshake
+ * auth and a new ticket. The server holds a certificate exactly when AUTH asked for one or the
+ * session brought it. The client keeps the last ticket it read.
+ */
+static int pha_round(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session, int expect, int auth)
+{
+    BIO *a = NULL, *b = NULL;
+    SSL *c = SSL_new(client), *s = SSL_new(server);
+    int i, ok = 0;
+    char byte;
+
+    if (c == NULL || s == NULL || !BIO_new_bio_pair(&a, 0, &b, 0))
+        goto end;
+    SSL_set_bio(c, a, a);
+    SSL_set_bio(s, b, b);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    SSL_set_post_handshake_auth(c, 1);
+    if (*session != NULL && !SSL_set_session(c, *session))
+        goto end;
+    for (i = 0; i < 32 && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++)
+        if (!step(c) || !step(s))
+            goto end;
+    if (i == 32 || SSL_session_reused(c) != expect || SSL_session_reused(s) != expect)
+        goto end;
+    /* the server asks; the client answers on its next read; the server reads that answer */
+    if (auth && (!SSL_verify_client_post_handshake(s) || SSL_write(s, "x", 1) != 1
+            || SSL_read(c, &byte, 1) != 1 || SSL_write(c, "y", 1) != 1
+            || SSL_read(s, &byte, 1) != 1 || !SSL_new_session_ticket(s)))
+        goto end;
+    if ((SSL_get0_peer_certificate(s) != NULL) != (auth || expect == 1)
+        || SSL_write(s, "z", 1) != 1 || SSL_read(c, &byte, 1) != 1)
+        goto end;
+    SSL_SESSION_free(*session);
+    *session = SSL_get1_session(c);
+    /* a connection freed without a shutdown makes its session unresumable */
+    ok = *session != NULL && SSL_SESSION_is_resumable(*session) && SSL_shutdown(c) >= 0
+        && SSL_shutdown(s) >= 0;
+ end:
+    if (!ok) {
+        fprintf(stderr, "%s: expected %d (auth %d), client reused %d, server reused %d, peer %s\n",
+            mode, expect, auth, c ? SSL_session_reused(c) : -1, s ? SSL_session_reused(s) : -1,
+            s != NULL && SSL_get0_peer_certificate(s) != NULL ? "yes" : "no");
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_free(c);
+    SSL_free(s);
+    return ok;
+}
+
+static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
+{
+    static const char *const known[] = {
+        "add", "capath", "ctx", "add-flag", "twice", "cross", "verified", "anchor-ctx",
+        "partial-anchor-ctx", "complete", "anchor", "partial-anchor", "ten", "long", "big", "dane",
+        "pha"
+    };
+    const char *chain = argv[3], *key = argv[4];
+    int on_server = strncmp(mode, "chain-server-", 13) == 0;
+    const char *c = mode + 13;
+    int flag = strcmp(c, "add-flag") == 0, twice = strcmp(c, "twice") == 0;
+    int add = flag || twice || strcmp(c, "add") == 0, capath = strcmp(c, "capath") == 0;
+    int anchor_ctx = strcmp(c, "anchor-ctx") == 0 || strcmp(c, "partial-anchor-ctx") == 0;
+    int other = strcmp(c, "ctx") == 0 || anchor_ctx;
+    int cross = strcmp(c, "cross") == 0, verified = strcmp(c, "verified") == 0;
+    int anchor = strcmp(c, "anchor") == 0 || strcmp(c, "anchor-ctx") == 0;
+    int panchor = strncmp(c, "partial-anchor", 14) == 0;
+    int extra = strcmp(c, "ten") == 0 ? 9 : strcmp(c, "long") == 0 ? 10 : 0;
+    int big = strcmp(c, "big") == 0, dane = strcmp(c, "dane") == 0;
+    int bound = strcmp(c, "long") == 0 || big;
+    int control = strcmp(c, "complete") == 0 || strcmp(c, "anchor") == 0
+        || strcmp(c, "partial-anchor") == 0 || strcmp(c, "ten") == 0;
+    int ok = 0, i, hashed = 0, found = 0;
+    X509 *root = read_pem(argv[5]), *inter = read_pem(argv[6]), *leaf = read_pem(chain);
+    X509 *xroot = NULL, *xcross = NULL, *bigx = NULL;
+    SSL_CTX *v = on_server ? server : client, *peer = on_server ? client : server, *v2 = NULL;
+    X509_STORE *store = X509_STORE_new(), *store2 = NULL;
+    char dir[] = "/tmp/chain-capath.XXXXXX", path[64] = "";
+    unsigned char keys[80];
+    SSL_SESSION *session = NULL;
+    unsigned long hash;
+    FILE *f;
+
+    for (i = 0; i < (int)(sizeof(known) / sizeof(known[0])); i++)
+        found |= strcmp(c, known[i]) == 0;
+    for (i = 0; i < 80; i++)
+        keys[i] = (unsigned char)(i * 7 + 1);
+    if (!found || root == NULL || inter == NULL || leaf == NULL || store == NULL
+        || ((cross || verified)
+            && ((xroot = read_pem(getenv("MGT_XROOT") ? getenv("MGT_XROOT") : "")) == NULL
+                || (xcross = read_pem(getenv(cross ? "MGT_XCROSS" : "MGT_XINTER")
+                         ? getenv(cross ? "MGT_XCROSS" : "MGT_XINTER") : "")) == NULL))
+        || (big && (bigx = read_pem(getenv("MGT_BIG") ? getenv("MGT_BIG") : "")) == NULL)
+        || ((dane || strcmp(c, "pha") == 0) && on_server == dane))
+        goto end;
+    SSL_CTX_set_cert_store(v, store);
+    if (!chain_verifier(v, on_server, chain, key, keys)
+        || (on_server ? !SSL_CTX_use_certificate_chain_file(client, chain)
+                || !SSL_CTX_use_PrivateKey_file(client, key, SSL_FILETYPE_PEM)
+                : !chain_verifier(server, 1, chain, key, keys))
+        || ((strcmp(c, "complete") == 0 || cross || big) && !SSL_CTX_add1_chain_cert(peer, root))
+        || (big && !SSL_CTX_add1_chain_cert(peer, bigx))
+        || (anchor
+            && (!X509_add1_trust_object(inter, OBJ_nid2obj(NID_anyExtendedKeyUsage))
+                || !X509_STORE_add_cert(store, inter)))
+        || (panchor && !X509_STORE_add_cert(store, inter))
+        || ((panchor || flag)
+            && !X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(v), X509_V_FLAG_PARTIAL_CHAIN))
+        || (verified && !X509_STORE_add_cert(store, root))
+        || (control && !X509_VERIFY_PARAM_set1_host(SSL_CTX_get0_param(v), "elsewhere.test", 0))
+        || (capath && (mkdtemp(dir) == NULL || !X509_STORE_load_path(store, dir))))
+        goto end;
+    for (i = 0; i < extra; i++)
+        if (!SSL_CTX_add1_chain_cert(peer, root))
+            goto end;
+    if (verified)
+        SSL_CTX_set_verify(v, SSL_VERIFY_PEER | (on_server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
+    /* the other side checks nothing (the server asks the client for no certificate) */
+    SSL_CTX_set_verify(peer, SSL_VERIFY_NONE, NULL);
+    if (strcmp(c, "pha") == 0) {
+        SSL_CTX_set_verify(server, SSL_VERIFY_PEER | SSL_VERIFY_POST_HANDSHAKE, let_pass);
+        ok = strcmp(version_arg, "1.3") == 0
+            && pha_round(client, server, &session, 0, 1)
+            && pha_round(client, server, &session, 1, 0)
+            && X509_STORE_add_cert(store, root)
+            && pha_round(client, server, &session, 0, 0);
+        goto end;
+    }
+    if (dane) {
+        unsigned char *der = NULL;
+
+        if (SSL_CTX_dane_enable(client) <= 0 || (dane_tlsa_len = i2d_X509(leaf, &der)) <= 0)
+            goto end;
+        dane_tlsa = der;
+    }
+    /* server: its cache holds the session in this process, but where a ticket carries it elsewhere */
+    if (on_server && !other)
+        SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
+    serial_phase = "first";
+    if (!serial_pair(client, server, &session, 0))
+        goto end;
+    serial_phase = "again";
+    if (twice && !serial_pair(client, server, &session, 1))
+        goto end;
+    if (add && !X509_STORE_add_cert(store, root))
+        goto end;
+    if ((cross || verified) && (!X509_STORE_add_cert(store, xcross) || !X509_STORE_add_cert(store, xroot)))
+        goto end;
+    if (capath) {
+        hash = X509_NAME_hash_ex(X509_get_subject_name(root), NULL, NULL, &hashed);
+        BIO_snprintf(path, sizeof(path), "%s/%08lx.0", dir, hash);
+        if (!hashed || (f = fopen(path, "w")) == NULL)
+            goto end;
+        hashed = PEM_write_X509(f, root);
+        fclose(f);
+        if (!hashed)
+            goto end;
+    }
+    if (other) {
+        if ((v2 = SSL_CTX_new(on_server ? TLS_server_method() : TLS_client_method())) == NULL
+            || (store2 = X509_STORE_new()) == NULL || !X509_STORE_add_cert(store2, root))
+            goto end;
+        SSL_CTX_set_cert_store(v2, store2);
+        store2 = NULL;
+        if (!chain_verifier(v2, on_server, chain, key, keys))
+            goto end;
+    }
+    serial_phase = control || dane ? "resume" : bound ? "full" : cross ? "refuse-3" : "refuse-root";
+    ok = serial_pair(other && !on_server ? v2 : client, other && on_server ? v2 : server, &session,
+        control || dane ? 1 : bound ? 0 : -1);
+ end:
+    if (path[0] != '\0')
+        unlink(path);
+    if (capath)
+        rmdir(dir);
+    X509_STORE_free(store2);
+    SSL_CTX_free(v2);
+    SSL_SESSION_free(session);
+    OPENSSL_free(dane_tlsa);
+    dane_tlsa = NULL;
+    X509_free(root);
+    X509_free(inter);
+    X509_free(leaf);
+    X509_free(xroot);
+    X509_free(xcross);
+    X509_free(bigx);
     return ok;
 }
 
@@ -856,6 +1233,12 @@ int main(int argc, char **argv)
         if (argc != 8)
             return 2;
         serial_phase = argv[7];
+        if (strlen(serial_phase) > 3 && strlen(serial_phase) < sizeof(serial_phase_buf)
+            && strcmp(serial_phase + strlen(serial_phase) - 3, "-ok") == 0) {
+            memcpy(serial_phase_buf, serial_phase, strlen(serial_phase) - 3);
+            serial_phase = serial_phase_buf;
+            serial_resumes = 1;
+        }
         ok = SSL_CTX_set_max_proto_version(client, version)
             && SSL_CTX_set_min_proto_version(client, version)
             && serial(client, server, argv);
@@ -863,29 +1246,36 @@ int main(int argc, char **argv)
         SSL_CTX_free(server);
         return !ok;
     }
+    if (strncmp(mode, "chain-", 6) == 0) {
+        ok = argc == 7 && store_change(client, server, argv);
+        SSL_CTX_free(client);
+        SSL_CTX_free(server);
+        return !ok;
+    }
     if (argc > 7)
         return 2;
     ordinary = strcmp(mode, "clean-import") == 0 || strcmp(mode, "denied-import") == 0;
-    /* import and pin-import: a session ca-certs checked, as bytes and back, resumes (0008) */
+    /*
+     * import and pin-import: a session as bytes and back resumes when its chain, rebuilt on
+     * resuming, denies nothing (0007); pin-import's client (SSL_VERIFY_NONE, no callback) asks no
+     * rebuild, as its full handshake refuses nothing either
+     */
     imported = strcmp(mode, "import") == 0 || strcmp(mode, "pin-import") == 0;
     control = strcmp(mode, "control") == 0 || strcmp(mode, "identical") == 0
         || strcmp(mode, "clean-import") == 0;
     /*
-     * spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session whose chain
-     * ca-certs checked in this process, and denied nothing in, resumes under the same deny list even
-     * when the application accepted it unverified (node's rejectUnauthorized: false): unverified, but
-     * not unverified-changed, after a new deny list. An application verifier (no ca-certs check)
-     * resumes on a clean result, as before 0007 (unverified-app), not on an error
-     * (unverified-app-error), nor after a chain build stopped by an internal error, whose ca-certs
-     * check is no evidence (unverified-app-internal).
+     * spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session resumes
+     * when its chain, rebuilt on resuming, denies nothing (0007), even when the application accepted
+     * it unverified (node's rejectUnauthorized: false): unverified, but not unverified-changed,
+     * after a new deny list. So does one an application verifier accepted, with a clean result
+     * (unverified-app) or an error (unverified-app-error), as upstream's does; but not one whose
+     * rebuild stops on an internal error (unverified-app-internal: the store's issuer lookup
+     * fails), which takes a full handshake.
      */
     unverified = strcmp(mode, "unverified") == 0 || strcmp(mode, "unverified-changed") == 0;
     app = strcmp(mode, "unverified-app") == 0 ? 1 : strncmp(mode, "unverified-app-error", 20) == 0 ? 2
         : strncmp(mode, "unverified-app-internal", 23) == 0 ? 3 : 0;
-    /*
-     * 0008: a session that does not count as checked carries no identities, so as bytes and back
-     * (-import) it takes a full handshake, as it does in this process.
-     */
+    /* -import: the session as bytes and back has the same outcome as in this process (0007) */
     roundtrip = ordinary || imported || (app > 1 && strstr(mode, "-import") != NULL);
     SSL_CTX_set_verify(client, SSL_VERIFY_PEER, NULL);
     if (strcmp(mode, "rewrite") == 0)
@@ -1004,7 +1394,7 @@ int main(int argc, char **argv)
             control || unverified || app ? "allowed.test"
                 : strcmp(mode, "missing") == 0 ? NULL : "DeNiEd.Test",
             strcmp(mode, "unverified-changed") == 0 || (!control && !imported && !unverified && !app),
-            control || imported || strcmp(mode, "unverified") == 0 || app == 1);
+            control || imported || strcmp(mode, "unverified") == 0 || app == 1 || app == 2);
     SSL_SESSION_free(session);
     SSL_CTX_free(client);
     SSL_CTX_free(server);

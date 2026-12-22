@@ -125,16 +125,7 @@ This reader also supports format 3 for hostname-specific denials.
   and on a DANE-EE leaf match, which skips chain building.
   Scoped rules compare the exact reference names, IP address and client SNI, folding ASCII case and
   ignoring one final dot. With no identity a matching digest still vetoes the chain.
-  A broken store or any scoped rule requires a full handshake. With only global rules, a
-  verified client or a server checking a cached client certificate can resume a session checked
-  in this process (0007 says what counts as checked). A serialized session loses that marker. It
-  resumes only by the identities 0008 records in it, re-checked against the deny list held now,
-  and with none it needs a fresh chain. Under global rules, a client using `SSL_VERIFY_NONE` with an
-  ordinary verification callback rechecks the cached leaf before resuming a session checked in this
-  process; a serialized one, like a verified client's, resumes only through 0008. Behind an application
-  certificate verifier, 0007 says when a session may resume, and 0008 when a serialized one may.
-  A new generation with a different format or deny file blocks attempted resumption until restart.
-  Ordinary full handshakes still use the process snapshot.
+  Whether a TLS session may resume is 0007's: 0001-0006 change only full handshakes.
   `by_store.c` needs no hook: 3.5 has no default store URI.
 - **Linking:** libcrypto links no framework, and nothing else is loaded but `/usr/lib`;
   `tests/macho-contract-test.sh` holds every image to that, and libcrypto to naming
@@ -193,16 +184,15 @@ This reader also supports format 3 for hostname-specific denials.
   **Upward:** a candidate for upstream, which tolerates `ENOENT` alone.
 - **`0006-mavergreen-trust-deny-named.patch`** (`ssl/`, `crypto/x509/`, every platform) makes every TLS
   refusal ca-certs causes say why. 0002 aborts a handshake whose chain ca-certs denies, or any chain
-  under a broken store, even under a verification callback that lets every error pass (node's), and
-  refuses a resumption after a new generation changed the policy; each raised upstream's bare
+  under a broken store, even under a verification callback that lets every error pass (node's); each
+  raised upstream's bare
   `SSL_R_CERTIFICATE_VERIFY_FAILED`, like any other verify failure, and a client that aborts never
   stores the peer, so node could read nothing (nodejs-24#38: its probe waited 15 s on a handshake that
   had failed in 9 ms). Now, where a client refuses a server's chain or a server a client's, the error
   carries `denied by ca-certs: certificate at depth N, sha256 HEX, subject /...` for a deny the store
   context marked (`mgt_denied`), or `ca-certs store is broken: <path>: <reason>` (`mgt_say`'s words,
   kept once inside `mgt_load`'s `RUN_ONCE` and read only after it) when the store really is broken,
-  never for another `X509_V_ERR_UNSPECIFIED`; a refused resumption, client or server, carries `ca-certs trust changed since
-  this process read it: restart the program to use it`. `SSL_get_verify_result` still reads
+  never for another `X509_V_ERR_UNSPECIFIED`. `SSL_get_verify_result` still reads
   `X509_V_ERR_CERT_REJECTED` or `X509_V_ERR_UNSPECIFIED`, and the alerts are unchanged. A rejection
   ca-certs did not make is unchanged. The broken store's own X509 error carries the same words, for a
   direct `X509_verify_cert` caller, whose first queued error it is: a program may report only the
@@ -210,82 +200,109 @@ This reader also supports format 3 for hostname-specific denials.
   Where ca-certs refuses a peer's chain, the errors the verification queued before the refusal (upstream's own, such as `ASN1_item_verify_ctx`'s on a signature that does not verify,
   which the callback let pass) are dropped, so the refusal is the only error queued; a refusal
   ca-certs did not make keeps them, as upstream. These are all the aborts 0001-0005 add (`statem_clnt.c` twice,
-  `statem_srvr.c` through `ssl_cert.c`, `ssl_sess.c`). CONSUMER.md 3 and 5: "the refusal reads
+  `statem_srvr.c` through `ssl_cert.c`). CONSUMER.md 3 and 5: "the refusal reads
   'denied'", "Denied is the last word". `tests/trust-consumer-test.sh` holds every refusing TLS mode to
   its words and verify result, and runs 041's and 050's rules under node's callback, client and
   server, each on its own store, plus a denied intermediate (depth 1 and its sha256) and a
   host-scoped deny; an untrusted leaf, and an application's own `X509_V_ERR_UNSPECIFIED` on a sound
   store, carry none of these words. Every refusal's first queued error must carry its words too,
-  at TLS 1.2 and 1.3, the server's refused resumption included (its client a fresh process, which
-  reads the new generation as its first, so only the server can refuse), and a denied intermediate
+  at TLS 1.2 and 1.3, and a denied intermediate
   behind a leaf's bad signature, standing in for CONSUMER.md row 066 (whose intermediate's own
   signature is not checked here, being a trust anchor), client and server, is refused as denied
   with nothing queued ahead of it, once a direct verification shows upstream queues its error first.
   **Upward:** none; the trust is ours.
-- **`0007-mavergreen-trust-resume-checked.patch`** (`ssl/`, `crypto/x509/`, every platform) widens what
-  counts as "checked" for 0002's resumption rule. 0002 counted only a verify result of `X509_V_OK`,
-  so a session an application accepted unverified (node's `rejectUnauthorized: false`: a self-signed
-  or untrusted peer under a callback that lets every error pass) never resumed under ca-certs'
-  global deny list, unlike upstream, and node's own resumption tests failed (nodejs-24#38). Since
-  0006 a deny aborts the handshake under any callback, so a session whose chain ca-certs checked,
-  denying nothing, is as safe to resume. `check_mavergreen_deny` records that on the store context
-  (`mgt_clean`) when it finishes, over whatever chain was built, a partial one included: that is
-  safe, as a full handshake builds the same chain and stops at the same place. An internal error
-  in the chain build (`build_chain` < 0) may stop it anywhere, so it clears `mgt_clean`.
-  `ssl_cert.c` copies the flag to the connection (`mgt_chain_checked`) for a certificate chain
-  when the connection's verify result `i` is success: `X509_verify_cert`'s, or an application
-  verifier's return (which may run `X509_verify_cert` on that context, or not). The client and the
-  server set the session's `mgt_checked` to 0002's condition (`X509_V_OK`) or that. The widening
-  adds nothing for a raw public key, an application verifier (`SSL_CTX_set_cert_verify_callback`)
-  that runs no `X509_verify_cert` on the handshake's context (it still counts, as before, when it
-  leaves `X509_V_OK`), a verification that failed, stopped before the check finished, or stopped
-  on an internal error, or a broken store; a serialized session (a ticket included) resumes only
-  through 0008, a new generation still refuses resumption until restart, and scoped rules
-  still require a full handshake. CONSUMER.md: "Resuming a TLS session is a verification".
-  `tests/trust-consumer-test.sh` resumes an unverified session under a global deny that does not
-  match it, client and server (`unverified`, `server-unverified`); refuses it after the deny list
-  changed (`unverified-changed`, `server-unverified-changed`); resumes behind an application
-  verifier that leaves `X509_V_OK` (`unverified-app`, `server-unverified-app`), and takes a full
-  handshake behind one that leaves an error and runs no check (`unverified-app-error`,
-  `server-unverified-app-error`), or that ignores a chain build stopped by an internal error (a
-  store whose issuer lookup fails; `unverified-app-internal`, client side), at TLS 1.2 and 1.3.
-  **Upward:** none; the trust is ours.
-- **`0008-mavergreen-trust-resume-digests.patch`** (`ssl/`, `crypto/x509/`, every platform) lets a
-  serialized session resume once its chain is re-checked. 0007's marker lives only in the process,
-  and `d2i_SSL_SESSION` clears it, so a session that left as bytes (`i2d_SSL_SESSION`, then `d2i` and
-  `SSL_set_session`: node's whole session API, and every server ticket) took a full handshake under
-  any global deny list, unlike upstream; 16 of node's resumption tests failed (nodejs-24#38). Where a
-  verification ends with the session counted as checked (0002's `X509_V_OK` or 0007's
-  `mgt_chain_checked`) and a peer certificate, the session keeps the identities of every
-  certificate `ossl_x509_mavergreen_tls_check` checked (the leaf, then the chain the store context
-  holds), with the keys a global rule matches (`mgt_denied`): sha256, sha1 and tbs-sha256. Nothing is
-  kept otherwise. They are serialized as an optional field, `[100] EXPLICIT OCTET STRING`, after
-  upstream 3.5's `[0]` to `[20]`: a format byte, 84 bytes per certificate, then their SHA-256. On
-  resuming, client or server, a session without 0007's marker that carries them resumes when the
-  store is sound, no scoped rule exists (scoped rules still need a full handshake), and no global
-  rule now matches any of them. Otherwise it takes a full handshake, which refuses a denied chain.
-  That holds for a client under a verification callback with `SSL_VERIFY_NONE` too (node's own
-  mode, `crypto_tls.cc`), whose serialized session 0002 let resume on its cached leaf alone (a
-  check 0002 added in 3.5.10-mavericks.15; before it, nothing): a new list denying its intermediate
-  did not stop it, measured on .20. A client with `SSL_VERIFY_NONE` and no callback still resumes
-  unchecked, as its full handshake accepts a denied chain too.
-  `d2i_SSL_SESSION` drops the field when its format, length or SHA-256 is wrong, so damaged bytes
-  read as none. A decoder without the field refuses the whole session: stock OpenSSL 3.5.5 and
-  openssl35 3.5.10-mavericks.20, measured, fail `d2i_SSL_SESSION` with `wrong tag`. node then sets
-  no session (`TLSWrap::SetSession`), and a server's undecodable ticket counts as none, so either
-  way that is a full handshake. The identities are no more to be trusted than the peer certificate
-  the session already holds: a client's saved session is the application's own data, and a ticket is
-  encrypted and authenticated under the server's key. A patch of its own, not more of 0007: 0007 is
-  the in-process marker, and this is a session format, which an OpenSSL bump may reach on its own.
-  CONSUMER.md: "re-checks the session's peer chain against the deny list it holds now".
-  `tests/trust-consumer-test.sh`, at TLS 1.2 and 1.3, client and server, verified or not, and
-  the client in node's mode as well (`serial-*`), saves a session and resumes it in a fresh process under the same deny list and
-  under one naming nothing in the chain. It refuses one whose intermediate a new list denies by
-  sha256, sha1 or tbs-sha256, or whose leaf is denied, and takes a full handshake under a scoped
-  rule. In one process it resumes through a server's external cache, and takes a full handshake
-  with the field stripped (as before 0008), truncated, changed, empty or in an unknown format. Bytes
-  cut inside the field do not decode. `import` and `pin-import` now resume, and a session that does
-  not count as checked still takes a full handshake as bytes (`-import`, `-ticket`).
-  `tests/session-tag-test.sh` fails if the upstream OpenSSL that `UPSTREAM_VERSION` names tags an
-  `SSL_SESSION_ASN1` field at or above `[100]`.
+- **`0007-mavergreen-trust-resume.patch`** (`ssl/`, `crypto/x509/`, every platform) decides whether
+  a TLS session may resume. CONSUMER.md: "Resuming a TLS session is a verification": a session
+  resumes only where a full handshake now would not refuse its peer's chain as denied.
+  **Policy** (`ossl_x509_mavergreen_resume_policy`), decided before anything about the session is
+  read, in this order: a broken store needs a full handshake; a new generation that changed the
+  format or the deny file since the process read them refuses the connection, client or server,
+  with `ca-certs trust changed since this process read it: restart the program to use it` (a full
+  handshake would still use the process's snapshot; a recompilation that changed neither is no
+  change); with ca-certs absent the session resumes, as upstream's; any scoped rule needs a full
+  handshake (its match depends on the names a full handshake checks); a deny list with no rule at
+  all resumes, as upstream's; otherwise, with global rules only, the chain is rebuilt.
+  **Evidence:** a full handshake keeps, beside the peer, the certificates the peer sent after its
+  leaf (`SSL_SESSION.mgt_chain`, in the order sent; `SSL_get_peer_cert_chain` holds the leaf on a
+  client and not on a server, and this holds it on neither), at most 10 certificates and 64 KB of
+  DER; past that none is kept. A session copy (`ssl_session_dup`: a TLS 1.3 ticket, post-handshake
+  auth) keeps them, and after post-handshake auth the new client chain replaces the old. A resumed
+  session's next ticket carries the chain first sent.
+  **Rebuild** (`ssl_mgt_resume`): from the session's leaf and those certificates, with the
+  connection's current store and parameters, through `ssl_verify_internal` itself, the function a
+  full handshake verifies with, so the store context is set up the same way (store, purpose,
+  `s->param`, security level, Suite B flags, DANE) and `X509_verify_cert` runs the same
+  `build_chain`, trusted-first or not as the parameters say. In a full handshake `verify_chain` runs
+  `build_chain`, then ca-certs' deny check (`check_mavergreen_deny`), then the extension, name and
+  revocation checks, and `internal_verify` (signatures) after all of them; the rebuild
+  (`mgt_resume`) stops right after the deny check, and `dane_verify`'s DANE-EE path stops the same
+  way after its veto. Its callback lets every error pass, so the application's callback and
+  verifier are not called; the chain is the one a full handshake builds whatever its verdict. The
+  session resumes when the check ran over the whole chain and denied nothing (`mgt_clean`); a
+  denial, an internal error, a session without its sent certificates, or a DANE verification that
+  ended before the check takes a full handshake, which then refuses a denied chain. Nothing on the
+  connection or the session changes: the session keeps its stored verify result, as upstream's,
+  the connection's DANE state is put back, and no error is left queued.
+  **Who:** a client, building its ClientHello, for any session but a raw public key's, when its
+  full handshake refuses a denied chain: `SSL_VERIFY_PEER`, or a verification callback or verifier
+  (node's mode, `crypto_tls.cc`: `SSL_VERIFY_NONE` with a callback that lets every error pass). One
+  with `SSL_VERIFY_NONE` and neither resumes without a rebuild, as its full handshake accepts a
+  denied chain too. An application verifier (`SSL_CTX_set_cert_verify_callback`) that runs no
+  `X509_verify_cert` gets the rebuild anyway, which is stricter than its full handshake: a denied
+  chain takes a full handshake, which then accepts it. A server, in `ssl_get_prev_session` (TLS
+  1.2's cache and tickets, TLS 1.3's PSK), for a session with a client certificate. That runs after
+  the client hello callback and before the servername callback, so the rebuild uses the store of
+  the `SSL_CTX` the connection has then: one a servername callback switches to is not yet in place.
+  The deny list is the process's either way; only the anchors the chain is built to can differ.
+  **Serialized:** `[100] EXPLICIT OCTET STRING`, after upstream 3.5's `[0]` to `[20]`, format 2:
+  the byte 2, the count, per certificate a 3-byte big-endian length and its DER, then the SHA-256
+  of all that. A chain that does not encode is left out. `d2i_SSL_SESSION` reads it only beside a
+  peer, and anything else as no certificates, never as an error: another format (format 1, the
+  digests 3.5.10-mavericks.21 wrote, included), a wrong checksum, a count over 10, a length
+  past the bytes or past 64 KB in all, a certificate `d2i_X509` refuses or that does not fill its
+  length, or bytes left over. No evidence under a global rule is one full handshake. A decoder
+  without the field refuses the whole session (stock OpenSSL 3.5.5 and openssl35
+  3.5.10-mavericks.20, measured: `wrong tag`); node then sets no session
+  (`TLSWrap::SetSession`), and a server's undecodable ticket counts as none, so either way that is a
+  full handshake. The certificates are no more to be trusted than the peer certificate the session
+  already holds: a client's saved session is the application's own data, and a ticket is encrypted
+  and authenticated under the server's key.
+  **Cost**, measured on Linux x86_64 (one pinned core, CPU time, medians of 3 interleaved runs of
+  20000 each), rebuilding a 3-certificate chain (leaf, intermediate, trusted root): a client's
+  first flight offering the session under a global rule, less the same under a list with no rule,
+  is 32 µs at TLS 1.2 and 31 µs at 1.3 with an in-memory `X509_STORE`, and 36 µs and 37 µs with a
+  CApath directory. A whole resumption there took about 400 µs (1.2) and 900 µs (1.3), and a full
+  handshake 1100 to 1600 µs.
+  **Tests:** `tests/trust-consumer-test.sh`, at TLS 1.2 and 1.3. In one process, client and server:
+  an unverified session resumes under a global rule that names nothing in it (`unverified`,
+  `server-unverified`); a new generation that changed the deny list is refused with the words
+  above (`changed`, `server-changed`, whose refusal is the server's first queued error,
+  `unverified-changed`, `server-unverified-changed`), and one that changed nothing is no change
+  (`identical`); a session an application verifier accepted resumes (`unverified-app`,
+  `unverified-app-error`), and one whose rebuild stops on an internal error takes a full handshake
+  (`unverified-app-internal`). As bytes in a fresh process
+  (`serial-*`: client and server, verified or not, the client in node's mode too): the session
+  resumes under the same list and under one naming nothing in its chain; is refused when a new list
+  denies its intermediate (by sha256, sha1 or tbs-sha256), leaf or root; takes a full handshake
+  under a scoped rule and is refused under a broken store; resumes through a server's external
+  cache; and takes a full handshake with the field stripped (as before 3.5.10-mavericks.21),
+  truncated, changed, in format 3 or format 1, empty, with a count one off or of 11, with a
+  certificate's DER damaged or one byte short of its length, or past 64 KB; stripped, it resumes
+  under a list with no rule. Bytes cut inside the field do not decode. A client with
+  `SSL_VERIFY_NONE` and no callback resumes under a list denying its intermediate
+  (`serial-client-none`). `chain-*`, client and server: a store that has come to complete the chain
+  past a denied certificate since the session was made is refused, as a full handshake would be,
+  whether the certificate reached it by `X509_STORE_add_cert`, a CApath directory, another
+  `SSL_CTX` taking the session, under `X509_V_FLAG_PARTIAL_CHAIN`, after a first resumption, through
+  a cross-signed path to a second root, or past a session verified clean or to an intermediate
+  anchor; a complete chain, an anchor, a partial-chain anchor and ten certificates resume; eleven
+  certificates, or 64 KB, take a full handshake; a DANE-EE client resumes under a list naming the
+  intermediate, as its full handshake checks the leaf alone; and a TLS 1.3 server's ticket after
+  post-handshake auth resumes with that client's certificate, and the next one takes a full
+  handshake once the denied root is in the store. Upstream's TLS tests (`make test`, on-mavericks) pass on 10.9 under ca-certs'
+  real deny list. `tests/session-tag-test.sh` fails if the upstream OpenSSL that `UPSTREAM_VERSION`
+  names tags an `SSL_SESSION_ASN1` field at or above `[100]`.
+  **History:** 3.5.10-mavericks.15 to .21 decided this by other rules: the cached leaf alone, a
+  "checked" marker held in the process, and serialized identities (format 1). Their patches and
+  release notes say how.
   **Upward:** none; the trust is ours.

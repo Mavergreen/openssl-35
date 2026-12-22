@@ -1,0 +1,739 @@
+--- a/crypto/x509/x509_mavergreen_trust.c
++++ b/crypto/x509/x509_mavergreen_trust.c
+@@ -28,6 +28,7 @@
+ #include <openssl/evp.h>
+ #include <openssl/objects.h>
+ #include <openssl/pem.h>
++#include <openssl/sha.h>
+ #include <openssl/x509.h>
+ #include <openssl/x509_vfy.h>
+ #include "internal/common.h"
+@@ -50,6 +51,11 @@
+ static MGT_ANCHOR *mgt_anchors = NULL;
+ static size_t mgt_n_anchors = 0;
+ static OSSL_MGT_DENY mgt_deny;
++/* openssl-35 (0007): the snapshot's directory, format and deny bytes, for resume_policy */
++static char mgt_dir[PATH_MAX];
++static char *mgt_deny_bytes;
++static size_t mgt_deny_len;
++static int mgt_format;
+ 
+ /*
+  * openssl-35: the broken store's "<path>: <reason>", as mgt_say printed it, for a TLS refusal.
+@@ -202,6 +208,7 @@
+     mgt_anchors = NULL;
+     mgt_n_anchors = 0;
+     ossl_mgt_deny_free(&mgt_deny);
++    OPENSSL_free(mgt_deny_bytes);
+ }
+ 
+ DEFINE_RUN_ONCE_STATIC(mgt_load)
+@@ -241,6 +248,11 @@
+         else
+             switch (ossl_mgt_deny_parse(buf, len, format, &mgt_deny)) {
+             case 1:
++                OPENSSL_strlcpy(mgt_dir, dir, sizeof(mgt_dir));
++                mgt_format = format;
++                mgt_deny_bytes = buf;
++                mgt_deny_len = len;
++                buf = NULL;
+                 break;
+             case 0:
+                 why = "is malformed";
+@@ -400,6 +412,180 @@
+ }
+ 
+ /*
++ * openssl-35 (0007): ca-certs' policy for a TLS session about to resume, decided before anything
++ * about the session is looked at. ssl_mgt_resume (ssl/ssl_cert.c) applies it.
++ *  - OSSL_MGT_RESUME_FULL: the store is broken, or the deny list holds a scoped rule (its match
++ *    depends on the names a full handshake checks): the session takes a full handshake.
++ *  - OSSL_MGT_RESUME_CHANGED: a new generation changed the format or the deny list since this
++ *    process read them. A full handshake would still use the process's snapshot, so the caller
++ *    refuses the connection, naming a restart (OSSL_MGT_CHANGED_TEXT). A recompilation that
++ *    changed neither is no change.
++ *  - OSSL_MGT_RESUME_OK: ca-certs is absent, or its deny list holds no rule at all, so nothing can
++ *    be denied: the session resumes, as upstream's does.
++ *  - OSSL_MGT_RESUME_REBUILD: global rules only. The session resumes only if its chain, rebuilt
++ *    now from what the peer sent, denies nothing.
++ * A broken store and scoped rules are decided before the no-rule fast path.
++ */
++int ossl_x509_mavergreen_resume_policy(void)
++{
++    int state = ossl_x509_mavergreen_trust_state();
++    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32];
++
++    if (state == OSSL_MGT_BROKEN)
++        return OSSL_MGT_RESUME_FULL;
++    mgt_root(root, sizeof(root));
++    if (ossl_mgt_choose_dir(root, (unsigned long)getuid(), dir, sizeof(dir)) != state)
++        return OSSL_MGT_RESUME_CHANGED;
++    if (state == OSSL_MGT_ABSENT)
++        return OSSL_MGT_RESUME_OK;
++    if (strcmp(dir, mgt_dir) != 0) {
++        char *buf = NULL;
++        size_t len;
++        int same;
++
++        BIO_snprintf(path, sizeof(path), "%s/format", dir);
++        same = mgt_slurp(path, &buf, &len) && ossl_mgt_format(buf, len) == mgt_format;
++        OPENSSL_free(buf);
++        if (!same)
++            return OSSL_MGT_RESUME_CHANGED;
++        buf = NULL;
++        BIO_snprintf(path, sizeof(path), "%s/deny", dir);
++        same = mgt_slurp(path, &buf, &len) && len == mgt_deny_len
++            && memcmp(buf, mgt_deny_bytes, len) == 0;
++        OPENSSL_free(buf);
++        if (!same)
++            return OSSL_MGT_RESUME_CHANGED;
++    }
++    if (mgt_deny.hosts != NULL)
++        return OSSL_MGT_RESUME_FULL;
++    /* mgt_deny.count counts every rule; with no scoped rule, every rule is global */
++    return mgt_deny.count == 0 ? OSSL_MGT_RESUME_OK : OSSL_MGT_RESUME_REBUILD;
++}
++
++/*
++ * openssl-35 (0007): the certificates a TLS peer sent after its leaf, which a session keeps so that
++ * resuming it can rebuild the chain a full handshake would (ssl_mgt_resume). At most
++ * OSSL_MGT_CHAIN_MAX certificates and OSSL_MGT_CHAIN_MAX_DER bytes of DER are kept; a longer chain
++ * is not, and its session takes a full handshake under a global rule.
++ * 1 if sk's certificates from index first on are within those bounds, else 0.
++ */
++int ossl_x509_mavergreen_chain_fits(const STACK_OF(X509) *sk, int first)
++{
++    int i, n = sk_X509_num(sk), len;
++    size_t total = 0;
++
++    if (first < 0 || n < first || n - first > OSSL_MGT_CHAIN_MAX)
++        return 0;
++    for (i = first; i < n; i++) {
++        if ((len = i2d_X509(sk_X509_value(sk, i), NULL)) <= 0)
++            return 0;
++        total += (size_t)len;
++        if (total > OSSL_MGT_CHAIN_MAX_DER)
++            return 0;
++    }
++    return 1;
++}
++
++/*
++ * openssl-35 (0007): sk as a session serializes it (format 2): the format byte, the number of
++ * certificates, then per certificate a 3-byte big-endian length and its DER, then the SHA-256 of
++ * everything before it. 1 with *out allocated, else 0 (sk out of bounds, or out of memory).
++ */
++int ossl_x509_mavergreen_chain_encode(const STACK_OF(X509) *sk, unsigned char **out,
++    size_t *outlen)
++{
++    int i, n, len;
++    size_t total = 2 + SHA256_DIGEST_LENGTH;
++    unsigned char *buf, *p, *q;
++
++    *out = NULL;
++    *outlen = 0;
++    if (!ossl_x509_mavergreen_chain_fits(sk, 0))
++        return 0;
++    n = sk_X509_num(sk);
++    for (i = 0; i < n; i++)
++        total += 3 + (size_t)i2d_X509(sk_X509_value(sk, i), NULL);
++    if ((buf = OPENSSL_malloc(total)) == NULL)
++        return 0;
++    p = buf;
++    *p++ = OSSL_MGT_CHAIN_FORMAT;
++    *p++ = (unsigned char)n;
++    for (i = 0; i < n; i++) {
++        q = p + 3;
++        if ((len = i2d_X509(sk_X509_value(sk, i), &q)) <= 0)
++            goto err;
++        p[0] = (unsigned char)(len >> 16);
++        p[1] = (unsigned char)(len >> 8);
++        p[2] = (unsigned char)len;
++        p = q;
++    }
++    if ((size_t)(p - buf) + SHA256_DIGEST_LENGTH != total
++        || !EVP_Digest(buf, (size_t)(p - buf), p, NULL, EVP_sha256(), NULL))
++        goto err;
++    *out = buf;
++    *outlen = total;
++    return 1;
++ err:
++    OPENSSL_free(buf);
++    return 0;
++}
++
++/*
++ * openssl-35 (0007): the certificates chain_encode wrote, or NULL for anything else: another
++ * format (format 1, the digests 3.5.10-mavericks.21 kept, included), a checksum that does
++ * not match, a count past OSSL_MGT_CHAIN_MAX, a length past the buffer or OSSL_MGT_CHAIN_MAX_DER in
++ * all, a certificate d2i_X509 refuses or that does not fill its length, or bytes left over. NULL
++ * means no evidence: such a session takes a full handshake under a global rule. Leaves the error
++ * queue as it found it.
++ */
++STACK_OF(X509) *ossl_x509_mavergreen_chain_decode(const unsigned char *p, size_t len,
++    OSSL_LIB_CTX *libctx, const char *propq)
++{
++    unsigned char md[SHA256_DIGEST_LENGTH];
++    const unsigned char *end, *q, *der;
++    STACK_OF(X509) *sk = NULL;
++    size_t total = 0, l;
++    X509 *x;
++    int i, n;
++
++    if (p == NULL || len < 2 + SHA256_DIGEST_LENGTH || p[0] != OSSL_MGT_CHAIN_FORMAT
++        || (n = p[1]) > OSSL_MGT_CHAIN_MAX)
++        return NULL;
++    ERR_set_mark();
++    end = p + len - SHA256_DIGEST_LENGTH;
++    if (!EVP_Digest(p, (size_t)(end - p), md, NULL, EVP_sha256(), NULL)
++        || CRYPTO_memcmp(md, end, sizeof(md)) != 0
++        || (sk = sk_X509_new_null()) == NULL)
++        goto err;
++    q = p + 2;
++    for (i = 0; i < n; i++) {
++        if (end - q < 3)
++            goto err;
++        l = ((size_t)q[0] << 16) | ((size_t)q[1] << 8) | (size_t)q[2];
++        q += 3;
++        total += l;
++        if (l == 0 || l > (size_t)(end - q) || total > OSSL_MGT_CHAIN_MAX_DER)
++            goto err;
++        der = q;
++        if ((x = d2i_X509(NULL, &der, (long)l)) == NULL)
++            goto err;
++        if (der != q + l || !ossl_x509_set0_libctx(x, libctx, propq) || !sk_X509_push(sk, x)) {
++            X509_free(x);
++            goto err;
++        }
++        q += l;
++    }
++    if (q != end)
++        goto err;
++    ERR_clear_last_mark();
++    return sk;
++ err:
++    OSSL_STACK_OF_X509_free(sk);
++    ERR_pop_to_mark();
++    return NULL;
++}
++
++/*
+  * openssl-35: the words a TLS refusal carries when ca-certs refused it. ctx's last error being
+  * ca-certs' deny gives "denied by ca-certs", the certificate's depth and SHA-256, and its subject
+  * (CONSUMER.md 5: the refusal reads "denied"); X509_V_ERR_UNSPECIFIED from a broken store gives
+--- a/crypto/x509/x509_vfy.c
++++ b/crypto/x509/x509_vfy.c
+@@ -209,8 +209,11 @@
+             goto broken;
+         }
+     }
++    /* openssl-35 (0007): what a resumption's rebuild asks (ssl_mgt_resume) */
++    ctx->mgt_clean = !ctx->mgt_denied;
+     return 1;
+  broken:
++    ctx->mgt_clean = 0;
+     ctx->error = X509_V_ERR_UNSPECIFIED;
+     /*
+      * openssl-35: this is the first error queued, ahead of the TLS refusal, and a program may report
+@@ -321,8 +324,17 @@
+ 
+         return veto <= 0 ? veto : ok;
+     }
+-    if ((ok = check_mavergreen_deny(ctx)) <= 0
+-        || (ok = check_extensions(ctx)) <= 0
++    if ((ok = check_mavergreen_deny(ctx)) <= 0)
++        return ok;
++    /*
++     * openssl-35 (0007): a resumption's rebuild (ssl_mgt_resume) stops here, so it runs exactly
++     * what a full handshake runs before ca-certs' deny check, build_chain, and the check itself,
++     * and nothing after it: no extension, name, revocation or signature check (internal_verify
++     * comes later still).
++     */
++    if (ctx->mgt_resume)
++        return 1;
++    if ((ok = check_extensions(ctx)) <= 0
+         || (ok = check_auth_level(ctx)) <= 0
+         || (ok = check_id(ctx)) <= 0
+         || (ok = X509_get_pubkey_parameters(NULL, ctx->chain) ? 1 : -1) <= 0
+@@ -2787,6 +2799,8 @@
+     ctx->store = store;
+     ctx->mgt_sni = NULL;
+     ctx->mgt_denied = 0;
++    ctx->mgt_clean = 0;
++    ctx->mgt_resume = 0;
+     ctx->cert = x509;
+     ctx->untrusted = chain;
+     ctx->crls = NULL;
+@@ -3517,6 +3531,9 @@
+          */
+         if ((ok = check_mavergreen_deny(ctx)) <= 0)
+             return ok;
++        /* openssl-35 (0007): as in verify_chain, a resumption's rebuild stops after the veto */
++        if (ctx->mgt_resume)
++            return 1;
+         /* Callback invoked as needed */
+         if (!check_leaf_suiteb(ctx, cert))
+             return 0;
+--- a/include/crypto/x509.h
++++ b/include/crypto/x509.h
+@@ -286,6 +286,8 @@
+     char *propq;
+     const char *mgt_sni; /* Borrowed from the client verification call */
+     int mgt_denied; /* Its X509_V_ERR_CERT_REJECTED is ca-certs' deny, at error_depth */
++    int mgt_clean; /* openssl-35 (0007): ca-certs' deny check ran over the chain, denying nothing */
++    int mgt_resume; /* openssl-35 (0007): stop after the deny check (ssl_mgt_resume's rebuild) */
+ };
+ 
+ /* PKCS#8 private key info structure */
+@@ -408,6 +410,24 @@
+     const char *propq);
+ int ossl_x509_mavergreen_trust_denied(X509_STORE_CTX *ctx, X509 *x);
+ int ossl_x509_mavergreen_refusal_text(X509_STORE_CTX *ctx, char *buf, size_t len);
++/* openssl-35 (0007): ca-certs' policy for a TLS session about to resume (ssl_mgt_resume) */
++# define OSSL_MGT_RESUME_CHANGED (-1)
++# define OSSL_MGT_RESUME_OK 0
++# define OSSL_MGT_RESUME_FULL 1
++# define OSSL_MGT_RESUME_REBUILD 2
++int ossl_x509_mavergreen_resume_policy(void);
++/* openssl-35: the words a refused resumption carries when a new generation changed ca-certs' policy */
++# define OSSL_MGT_CHANGED_TEXT \
++    "ca-certs trust changed since this process read it: restart the program to use it"
++/* openssl-35 (0007): the certificates a TLS peer sent after its leaf, as a session keeps them */
++# define OSSL_MGT_CHAIN_FORMAT 2
++# define OSSL_MGT_CHAIN_MAX 10
++# define OSSL_MGT_CHAIN_MAX_DER 65536
++int ossl_x509_mavergreen_chain_fits(const STACK_OF(X509) *sk, int first);
++int ossl_x509_mavergreen_chain_encode(const STACK_OF(X509) *sk, unsigned char **out,
++    size_t *outlen);
++STACK_OF(X509) *ossl_x509_mavergreen_chain_decode(const unsigned char *p, size_t len,
++    OSSL_LIB_CTX *libctx, const char *propq);
+ int ossl_x509_mavergreen_tls_check(X509_STORE_CTX *ctx, X509_VERIFY_PARAM *param,
+     const char *sni, X509 *leaf);
+ 
+--- a/ssl/ssl_asn1.c
++++ b/ssl/ssl_asn1.c
+@@ -14,6 +14,7 @@
+ #include <openssl/asn1t.h>
+ #include <openssl/encoder.h>
+ #include <openssl/x509.h>
++#include "crypto/x509.h"
+ 
+ typedef struct {
+     uint32_t version;
+@@ -46,6 +47,7 @@
+     ASN1_OCTET_STRING *ticket_appdata;
+     uint32_t kex_group;
+     ASN1_OCTET_STRING *peer_rpk;
++    ASN1_OCTET_STRING *mgt_chain;
+ } SSL_SESSION_ASN1;
+ 
+ ASN1_SEQUENCE(SSL_SESSION_ASN1) = {
+@@ -78,7 +80,15 @@
+     ASN1_EXP_OPT_EMBED(SSL_SESSION_ASN1, tlsext_max_fragment_len_mode, ZUINT32, 17),
+     ASN1_EXP_OPT(SSL_SESSION_ASN1, ticket_appdata, ASN1_OCTET_STRING, 18),
+     ASN1_EXP_OPT_EMBED(SSL_SESSION_ASN1, kex_group, UINT32, 19),
+-    ASN1_EXP_OPT(SSL_SESSION_ASN1, peer_rpk, ASN1_OCTET_STRING, 20)
++    ASN1_EXP_OPT(SSL_SESSION_ASN1, peer_rpk, ASN1_OCTET_STRING, 20),
++    /*
++     * openssl-35 (0007): the certificates the peer sent after its leaf (mgt_chain), as
++     * ossl_x509_mavergreen_chain_encode writes them. Upstream 3.5's fields are untagged up to
++     * master_key, then tagged [0] to [20]; tests/session-tag-test.sh fails if an upstream release
++     * takes [100]. A decoder without this field refuses the whole session (SEQUENCE length
++     * mismatch); one with it reads anything but format 2, whole, as no certificates.
++     */
++    ASN1_EXP_OPT(SSL_SESSION_ASN1, mgt_chain, ASN1_OCTET_STRING, 100)
+ } static_ASN1_SEQUENCE_END(SSL_SESSION_ASN1)
+ 
+ IMPLEMENT_STATIC_ASN1_ENCODE_FUNCTIONS(SSL_SESSION_ASN1)
+@@ -129,6 +139,9 @@
+     ASN1_OCTET_STRING alpn_selected;
+     ASN1_OCTET_STRING ticket_appdata;
+     ASN1_OCTET_STRING peer_rpk;
++    ASN1_OCTET_STRING mgt_chain;
++    unsigned char *mgt_chain_der = NULL;
++    size_t mgt_chain_len = 0;
+ 
+     long l;
+     int ret;
+@@ -217,8 +230,16 @@
+         ssl_session_oinit(&as.ticket_appdata, &ticket_appdata,
+             in->ticket_appdata, in->ticket_appdata_len);
+ 
++    /* 0007: a chain that does not encode (out of bounds, out of memory) is left out: no evidence */
++    if (in->mgt_chain != NULL
++        && ossl_x509_mavergreen_chain_encode(in->mgt_chain, &mgt_chain_der, &mgt_chain_len))
++        ssl_session_oinit(&as.mgt_chain, &mgt_chain, mgt_chain_der, mgt_chain_len);
++    else
++        as.mgt_chain = NULL;
++
+     ret = i2d_SSL_SESSION_ASN1(&as, pp);
+     OPENSSL_free(peer_rpk.data);
++    OPENSSL_free(mgt_chain_der);
+     return ret;
+ }
+ 
+@@ -333,6 +354,9 @@
+     ssl_session_calculate_timeout(ret);
+ 
+     X509_free(ret->peer);
++    /* 0007: no sent chain beside the new peer until it is read below, whatever fails first */
++    OSSL_STACK_OF_X509_free(ret->mgt_chain);
++    ret->mgt_chain = NULL;
+     ret->peer = as->peer;
+     as->peer = NULL;
+ 
+@@ -418,6 +442,11 @@
+         ret->ticket_appdata_len = 0;
+     }
+ 
++    /* 0007: anything but a whole format-2 chain reads as none: a full handshake under a global rule */
++    if (as->mgt_chain != NULL && ret->peer != NULL)
++        ret->mgt_chain = ossl_x509_mavergreen_chain_decode(as->mgt_chain->data,
++            (size_t)as->mgt_chain->length, libctx, propq);
++
+     M_ASN1_free_of(as, SSL_SESSION_ASN1);
+ 
+     if ((a != NULL) && (*a == NULL))
+--- a/ssl/ssl_cert.c
++++ b/ssl/ssl_cert.c
+@@ -425,9 +425,21 @@
+  *  0: Verify failure or error
+  * -1: Retry required
+  */
+-static int ssl_verify_internal(SSL_CONNECTION *s, STACK_OF(X509) *sk, EVP_PKEY *rpk)
++/* openssl-35 (0007): a resumption's rebuild lets every error pass; only ca-certs' deny decides */
++static int mgt_resume_cb(int ok, X509_STORE_CTX *ctx)
+ {
+-    X509 *x;
++    return 1;
++}
++
++/*
++ * openssl-35 (0007): with mgt_resume, ssl_mgt_resume's rebuild of a session's chain: the store
++ * context is set up as for a full handshake, then 1 if ca-certs' deny check ran over the chain
++ * X509_verify_cert built and denied nothing, else 0; nothing on s is changed.
++ */
++static int ssl_verify_internal(SSL_CONNECTION *s, STACK_OF(X509) *sk, EVP_PKEY *rpk,
++    int mgt_resume)
++{
++    X509 *x = NULL;
+     int i = 0;
+     X509_STORE *verify_store;
+     X509_STORE_CTX *ctx = NULL;
+@@ -510,6 +522,13 @@
+         ctx->mgt_sni = mgt_sni;
+     }
+ 
++    if (mgt_resume) {
++        X509_STORE_CTX_set_verify_cb(ctx, mgt_resume_cb);
++        ctx->mgt_resume = 1;
++        i = sk != NULL && X509_verify_cert(ctx) > 0 && ctx->mgt_clean;
++        goto end;
++    }
++
+     if (s->verify_callback)
+         X509_STORE_CTX_set_verify_cb(ctx, s->verify_callback);
+ 
+@@ -527,6 +546,29 @@
+     s->verify_result = X509_STORE_CTX_get_error(ctx);
+     if (!ossl_x509_mavergreen_refusal_text(ctx, s->mgt_refusal, sizeof(s->mgt_refusal)))
+         s->mgt_refusal[0] = '\0';
++    /*
++     * 0007: what the peer sent after its leaf, whatever the verdict, for the session to keep
++     * (ssl_mgt_resume). sk holds the leaf first on both sides. Past the bounds, none is kept.
++     */
++    if (sk != NULL && ossl_x509_mavergreen_chain_fits(sk, 1)) {
++        if ((s->mgt_chain = sk_X509_new_reserve(NULL, sk_X509_num(sk) - 1)) == NULL) {
++            i = 0;
++        } else {
++            int j;
++
++            for (j = 1; j < sk_X509_num(sk); j++) {
++                X509 *c = sk_X509_value(sk, j);
++
++                if (!X509_up_ref(c)) {
++                    OSSL_STACK_OF_X509_free(s->mgt_chain);
++                    s->mgt_chain = NULL;
++                    i = 0;
++                    break;
++                }
++                sk_X509_push(s->mgt_chain, c);
++            }
++        }
++    }
+     OSSL_STACK_OF_X509_free(s->verified_chain);
+     s->verified_chain = NULL;
+ 
+@@ -560,7 +602,9 @@
+ int ssl_verify_rpk(SSL_CONNECTION *s, EVP_PKEY *rpk)
+ {
+     s->mgt_refusal[0] = '\0';
+-    return ssl_verify_internal(s, NULL, rpk);
++    OSSL_STACK_OF_X509_free(s->mgt_chain);
++    s->mgt_chain = NULL;
++    return ssl_verify_internal(s, NULL, rpk, 0);
+ }
+ 
+ /*
+@@ -573,7 +617,71 @@
+ int ssl_verify_cert_chain(SSL_CONNECTION *s, STACK_OF(X509) *sk)
+ {
+     s->mgt_refusal[0] = '\0';
+-    return ssl_verify_internal(s, sk, NULL);
++    OSSL_STACK_OF_X509_free(s->mgt_chain);
++    s->mgt_chain = NULL;
++    return ssl_verify_internal(s, sk, NULL, 0);
++}
++
++/*
++ * openssl-35 (0007): whether sess may resume on s under ca-certs' trust. A resumption is a
++ * verification (ca-certs CONSUMER.md): a session resumes only where a full handshake now would
++ * not refuse its peer's chain as denied.
++ *  - ossl_x509_mavergreen_resume_policy decides first: a broken store or a scoped rule needs a
++ *    full handshake (1), a changed generation refuses (-1), and with ca-certs absent or no rule
++ *    at all the session resumes (0), as upstream's does.
++ *  - Otherwise (global rules) and with rebuild set, the chain is rebuilt now: from the session's
++ *    leaf (peer) and the certificates the peer sent after it (mgt_chain), with s's current store
++ *    and parameters, by ssl_verify_internal itself, the function a full handshake verifies with,
++ *    so the store context is set up the same way (store, purpose, s->param, security level, Suite
++ *    B flags, DANE) and X509_verify_cert runs the same build_chain, trusted-first or not as the
++ *    parameters say. mgt_resume stops it after ca-certs' deny check, which runs before every
++ *    signature, extension and name check in a full handshake too (verify_chain). The callback lets
++ *    every error pass, so the application's callback and verifier are not called; the chain is
++ *    the one a full handshake builds whatever its verdict, since build_chain's choices do not
++ *    depend on the callback. 0 if the check ran over the whole chain and denied nothing, else 1:
++ *    a denied certificate, an internal error, a session with no leaf or no sent chain (decoded
++ *    from bytes without them), or a DANE verification that ended before the check.
++ *  - rebuild is 0 for a client with SSL_VERIFY_NONE and no callback or verifier: its full
++ *    handshake does not refuse a denied chain either (statem_clnt.c), so neither does this.
++ * An application verifier (SSL_CTX_set_cert_verify_callback) that runs no X509_verify_cert gets
++ * the rebuild too, which is stricter than its full handshake: a denied chain takes a full
++ * handshake, which then accepts it.
++ * Nothing on s or sess changes: the session keeps its stored verify result, as upstream's does,
++ * and s's DANE state is put back as it was. No error is left queued.
++ */
++int ssl_mgt_resume(SSL_CONNECTION *s, SSL_SESSION *sess, int rebuild)
++{
++    int policy = ossl_x509_mavergreen_resume_policy(), i, n, clean;
++    STACK_OF(X509) *sk;
++    SSL_DANE *dane = &s->dane;
++    X509 *mcert = dane->mcert;
++    danetls_record *mtlsa = dane->mtlsa;
++    int mdpth = dane->mdpth, pdpth = dane->pdpth;
++
++    if (policy != OSSL_MGT_RESUME_REBUILD)
++        return policy;
++    if (!rebuild)
++        return 0;
++    if (sess->peer == NULL || sess->mgt_chain == NULL)
++        return 1;
++    n = sk_X509_num(sess->mgt_chain);
++    if ((sk = sk_X509_new_reserve(NULL, n + 1)) == NULL)
++        return 1;
++    /* a view, as the peer sent it: the leaf first; the session keeps its references */
++    sk_X509_push(sk, sess->peer);
++    for (i = 0; i < n; i++)
++        sk_X509_push(sk, sk_X509_value(sess->mgt_chain, i));
++    dane->mcert = NULL;
++    ERR_set_mark();
++    clean = ssl_verify_internal(s, sk, NULL, 1);
++    ERR_pop_to_mark();
++    X509_free(dane->mcert);
++    dane->mcert = mcert;
++    dane->mtlsa = mtlsa;
++    dane->mdpth = mdpth;
++    dane->pdpth = pdpth;
++    sk_X509_free(sk);
++    return clean > 0 ? 0 : 1;
+ }
+ 
+ static void set0_CA_list(STACK_OF(X509_NAME) **ca_list,
+--- a/ssl/ssl_lib.c
++++ b/ssl/ssl_lib.c
+@@ -1512,6 +1512,7 @@
+     OPENSSL_free(s->server_cert_type);
+ 
+     OSSL_STACK_OF_X509_free(s->verified_chain);
++    OSSL_STACK_OF_X509_free(s->mgt_chain);
+ 
+     if (ssl->method != NULL)
+         ssl->method->ssl_deinit(ssl);
+--- a/ssl/ssl_local.h
++++ b/ssl/ssl_local.h
+@@ -512,6 +512,14 @@
+     /* Certificate chain peer sent. */
+     STACK_OF(X509) *peer_chain;
+     /*
++     * openssl-35 (0007): the certificates the peer sent after its leaf, in the order sent, on
++     * either side (peer_chain holds the leaf on a client and not on a server; this never does).
++     * Resuming rebuilds the chain from peer and these (ssl_mgt_resume). NULL: none known (a
++     * session decoded without them, or a chain past OSSL_MGT_CHAIN_MAX); empty: the peer sent
++     * its leaf alone. Serialized as [100] (ssl_asn1.c).
++     */
++    STACK_OF(X509) *mgt_chain;
++    /*
+      * when app_verify_callback accepts a session where the peer's
+      * certificate is not ok, we must remember the error for session reuse:
+      */
+@@ -1581,6 +1589,8 @@
+     long verify_result;
+     /* openssl-35: why ca-certs refused the peer's chain, for the refusal's error, or "" */
+     char mgt_refusal[1280]; /* a longer refusal is cut short, never overrun */
++    /* openssl-35 (0007): the last verification's sent certificates after the leaf, for session */
++    STACK_OF(X509) *mgt_chain;
+     /*
+      * What we put in certificate_authorities extension for TLS 1.3
+      * (ClientHello and CertificateRequest) or just client cert requests for
+@@ -2593,6 +2603,7 @@
+ 
+ __owur int ssl_verify_cert_chain(SSL_CONNECTION *s, STACK_OF(X509) *sk);
+ __owur int ssl_verify_rpk(SSL_CONNECTION *s, EVP_PKEY *rpk);
++__owur int ssl_mgt_resume(SSL_CONNECTION *s, SSL_SESSION *sess, int rebuild);
+ __owur int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags);
+ __owur int ssl_cert_set_cert_store(CERT *c, X509_STORE *store, int chain,
+     int ref);
+--- a/ssl/ssl_sess.c
++++ b/ssl/ssl_sess.c
+@@ -19,6 +19,7 @@
+ #include "internal/cryptlib.h"
+ #include "internal/ssl_unwrap.h"
+ #include "ssl_local.h"
++#include "crypto/x509.h"
+ #include "statem/statem_local.h"
+ 
+ static void SSL_SESSION_list_remove(SSL_CTX *ctx, SSL_SESSION *s);
+@@ -165,6 +166,7 @@
+     dest->peer = NULL;
+     dest->peer_rpk = NULL;
+     dest->ticket_appdata = NULL;
++    dest->mgt_chain = NULL;
+     memset(&dest->ex_data, 0, sizeof(dest->ex_data));
+ 
+     /* As the copy is not in the cache, we remove the associated pointers */
+@@ -259,6 +261,11 @@
+             goto err;
+     }
+ 
++    /* openssl-35 (0007): a copy (a TLS 1.3 ticket's, post-handshake auth's) rebuilds as the original */
++    if (src->mgt_chain != NULL
++        && (dest->mgt_chain = X509_chain_up_ref(src->mgt_chain)) == NULL)
++        goto err;
++
+     return dest;
+ err:
+     SSL_SESSION_free(dest);
+@@ -637,6 +644,27 @@
+ 
+     /* Now ret is non-NULL and we own one of its reference counts. */
+ 
++    /*
++     * openssl-35 (0007): a session with a client certificate resumes only where a full handshake
++     * would not refuse its chain (ssl_mgt_resume). Here for TLS 1.2's cache and tickets and for
++     * TLS 1.3's PSK alike (ssl_get_prev_session parses the PSK extension above). This runs
++     * before the servername callback (final_server_name, from tls_parse_all_extensions) and after
++     * the client hello callback, so the rebuild uses the store of the SSL_CTX the connection has
++     * then: one a servername callback switches to is not yet in place. The deny list is the
++     * process's either way; only the anchors the chain is built to can differ.
++     */
++    if (ret->peer != NULL) {
++        int mgt = ssl_mgt_resume(s, ret, 1);
++
++        if (mgt < 0) {
++            SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
++                "%s", OSSL_MGT_CHANGED_TEXT);
++            fatal = 1;
++        }
++        if (mgt != 0)
++            goto err;
++    }
++
+     /* Check TLS version consistency */
+     if (ret->ssl_version != s->version)
+         goto err;
+@@ -871,6 +899,7 @@
+ #endif
+     OPENSSL_free(ss->ext.alpn_selected);
+     OPENSSL_free(ss->ticket_appdata);
++    OSSL_STACK_OF_X509_free(ss->mgt_chain);
+     CRYPTO_FREE_REF(&ss->references);
+     OPENSSL_clear_free(ss, sizeof(*ss));
+ }
+--- a/ssl/statem/statem_clnt.c
++++ b/ssl/statem/statem_clnt.c
+@@ -29,6 +29,7 @@
+ #include "internal/cryptlib.h"
+ #include "internal/comp.h"
+ #include "internal/ssl_unwrap.h"
++#include "crypto/x509.h"
+ 
+ static MSG_PROCESS_RETURN tls_process_as_hello_retry_request(SSL_CONNECTION *s,
+     PACKET *pkt);
+@@ -1176,7 +1177,7 @@
+ {
+     unsigned char *p;
+     size_t sess_id_len;
+-    int i, protverr;
++    int i, protverr, mgt = 0;
+ #ifndef OPENSSL_NO_COMP
+     SSL_COMP *comp;
+ #endif
+@@ -1191,9 +1192,27 @@
+         return CON_FUNC_ERROR;
+     }
+ 
++    /*
++     * openssl-35 (0007): a session resumes only where a full handshake would not refuse its
++     * peer's chain (ssl_mgt_resume). The rebuild applies to a client whose full handshake refuses
++     * a denied chain: SSL_VERIFY_PEER, or a verification callback or verifier (node's mode:
++     * SSL_VERIFY_NONE with a callback that lets every error pass). A session with only a raw
++     * public key has no chain to check.
++     */
++    if (sess != NULL && SSL_SESSION_is_resumable(sess)
++        && !(sess->peer_rpk != NULL && sess->peer == NULL && sess->peer_chain == NULL)) {
++        mgt = ssl_mgt_resume(s, sess, s->verify_mode != SSL_VERIFY_NONE
++            || s->verify_callback != NULL || sctx->app_verify_callback != NULL);
++        if (mgt < 0) {
++            SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
++                "%s", OSSL_MGT_CHANGED_TEXT);
++            return CON_FUNC_ERROR;
++        }
++    }
+     if (sess == NULL
+         || !ssl_version_supported(s, sess->ssl_version, NULL)
+-        || !SSL_SESSION_is_resumable(sess)) {
++        || !SSL_SESSION_is_resumable(sess)
++        || mgt > 0) {
+         if (s->hello_retry_request == SSL_HRR_NONE
+             && !ssl_get_new_session(s, 0)) {
+             /* SSLfatal() already called */
+@@ -2183,6 +2202,10 @@
+     X509_free(s->session->peer);
+     s->session->peer = x;
+     s->session->verify_result = s->verify_result;
++    /* openssl-35 (0007): what a later resumption rebuilds from (ssl_mgt_resume) */
++    OSSL_STACK_OF_X509_free(s->session->mgt_chain);
++    s->session->mgt_chain = s->mgt_chain;
++    s->mgt_chain = NULL;
+     /* Ensure there is no RPK */
+     EVP_PKEY_free(s->session->peer_rpk);
+     s->session->peer_rpk = NULL;
+--- a/ssl/statem/statem_srvr.c
++++ b/ssl/statem/statem_srvr.c
+@@ -3853,6 +3853,17 @@
+     X509_free(s->session->peer);
+     s->session->peer = sk_X509_shift(sk);
+     s->session->verify_result = s->verify_result;
++    /*
++     * openssl-35 (0007): what a later resumption rebuilds from (ssl_mgt_resume), from this
++     * message's verification: none when the client sent no certificate. After post-handshake
++     * auth s->session is the copy made above, so the new certificate's chain replaces the old.
++     */
++    OSSL_STACK_OF_X509_free(s->session->mgt_chain);
++    s->session->mgt_chain = NULL;
++    if (s->session->peer != NULL) {
++        s->session->mgt_chain = s->mgt_chain;
++        s->mgt_chain = NULL;
++    }
+ 
+     OSSL_STACK_OF_X509_free(s->session->peer_chain);
+     s->session->peer_chain = sk;

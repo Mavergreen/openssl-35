@@ -43,11 +43,11 @@
 #              resumption after the policy changed with "ca-certs trust changed". A deny behind a
 #              signature that does not verify, whose upstream error is queued first, is still
 #              refused with only "denied by ca-certs" queued, client and server.
-#            - a session as bytes and back (node's session API, a server's ticket or external cache)
-#              resumes, client and server, verified or not, only once the identities it carries
-#              (0008) are re-checked against the deny list held now: in a fresh process, a denied
-#              intermediate or leaf is refused, and damaged or absent identities take a full
-#              handshake.
+#            - a session, in this process or as bytes and back (node's session API, a server's
+#              ticket or external cache), resumes, client and server, verified or not, only once
+#              its chain, rebuilt from what the peer sent (0007), denies nothing under the deny
+#              list held now: in a fresh process, a denied intermediate, leaf or root is refused,
+#              and damaged, absent or out-of-bounds certificates take a full handshake.
 set -eu
 R="$(cd "$(dirname "$0")/.." && pwd)"
 fail() { echo "FAIL: $1"; exit 1; }
@@ -228,8 +228,24 @@ printf 'subjectAltName=DNS:allowed.test\n' > "$W/leaf.ext"
   && "$C/bin/openssl" x509 -req -in "$W/lcsr" -CA "$W/inter" -CAkey "$W/ikey" -set_serial 3 -days 1 \
     -extfile "$W/leaf.ext" -out "$W/leaf"; } > "$W/log" 2>&1 || fail "cannot generate the chain fixture: $(cat "$W/log")"
 cat "$W/leaf" "$W/inter" > "$W/chain"
+{ "$C/bin/openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=deny-cross-root \
+    -addext 'basicConstraints=critical,CA:TRUE' -keyout "$W/ykey" -out "$W/xroot" \
+  && "$C/bin/openssl" req -new -key "$W/rkey" -subj /CN=deny-root -out "$W/rcsr" \
+  && "$C/bin/openssl" x509 -req -in "$W/rcsr" -CA "$W/xroot" -CAkey "$W/ykey" -set_serial 4 -days 1 \
+    -extfile "$W/ca.ext" -out "$W/xcross" \
+  && "$C/bin/openssl" x509 -req -in "$W/icsr" -CA "$W/xroot" -CAkey "$W/ykey" -set_serial 5 -days 1 \
+    -extfile "$W/ca.ext" -out "$W/xinter"; } > "$W/log" 2>&1 || fail "cannot generate the cross fixtures: $(cat "$W/log")"
+{ printf 'subjectAltName=@alt\n[alt]\n'; i=1; while [ $i -le 2400 ]; do echo "DNS.$i=name$i.big-certificate.test"; i=$((i + 1)); done; } > "$W/big.ext"
+{ "$C/bin/openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=big -keyout "$W/bkey" \
+    -out "$W/bcsr" \
+  && "$C/bin/openssl" x509 -req -in "$W/bcsr" -key "$W/bkey" -days 1 -extfile "$W/big.ext" -out "$W/big"; } \
+  > "$W/log" 2>&1 || fail "cannot generate the big certificate: $(cat "$W/log")"
+[ "$("$C/bin/openssl" x509 -in "$W/big" -outform DER | wc -c)" -gt 65536 ] || fail "the big certificate is not past 64 KB"
+export MGT_XROOT="$W/xroot" MGT_XCROSS="$W/xcross" MGT_XINTER="$W/xinter" MGT_BIG="$W/big"
 ihash="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 lhash="$("$C/bin/openssl" x509 -in "$W/leaf" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+rhash="$("$C/bin/openssl" x509 -in "$W/root" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+yhash="$("$C/bin/openssl" x509 -in "$W/xroot" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 ihash1="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha1 -r | cut -d' ' -f1)"
 "$C/bin/openssl" x509 -in "$W/inter" -outform DER -out "$W/inter.der" 2> "$W/log" || fail "cannot read the intermediate: $(cat "$W/log")"
 tbs="$("$C/bin/openssl" asn1parse -inform DER -in "$W/inter.der" 2> "$W/log" | sed -n 's/^ *4:d=1 *hl= *\([0-9]*\) *l= *\([0-9]*\) *cons: *SEQUENCE.*/\1 \2/p')"
@@ -247,8 +263,8 @@ for version in 1.2 1.3; do
   # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- under global rules that
   #       deny nothing here, a session accepted unverified (self-signed, a callback that lets every
   #       error pass, as node's) resumes, client and server, as does one an application verifier
-  #       passed clean; one an application verifier passed with an error, and no ca-certs check
-  #       or one stopped by an internal error, takes a full handshake. As bytes and back (-import,
+  #       passed, clean or with an error: its chain, rebuilt on resuming, denies nothing. One whose
+  #       rebuild stops on an internal error takes a full handshake. As bytes and back (-import,
   #       and a server's -ticket), each has the same outcome.
   for mode in unverified unverified-app unverified-app-error unverified-app-internal server-unverified \
     server-unverified-app server-unverified-app-error unverified-app-error-import \
@@ -292,15 +308,19 @@ for version in 1.2 1.3; do
   echo "ok: TLS $version global leaf veto with SSL_VERIFY_NONE and ordinary callback on import"
   # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session that leaves
   #       the process as bytes (node's session API: i2d, then d2i and SSL_set_session) carries the
-  #       identity of each certificate ca-certs checked in the peer's chain. It resumes, client and
-  #       server, verified or not, and the client in node's mode (SSL_VERIFY_NONE with a callback
-  #       that returns 1) too, in a fresh process under the same deny list or one naming nothing
-  #       in the chain; under one naming the intermediate by sha256, sha1 or tbs-sha256 it is
-  #       refused, as it is under a host-scoped rule. Bytes without those identities, or with them
-  #       cut short, changed, empty or in a format 0008 does not know, take a full handshake, or do
-  #       not decode.
+  #       certificates the peer sent after its leaf, and resuming rebuilds the chain from them with
+  #       the store and the deny list held now. It resumes, client and server, verified or not
+  #       (a partial chain [L,I] included), and the client in node's mode (SSL_VERIFY_NONE with a
+  #       callback that returns 1) too, in a fresh process under the same deny list or one naming
+  #       nothing in the chain; under one naming the intermediate by sha256, sha1 or tbs-sha256,
+  #       or the leaf, it is refused; a host-scoped rule takes a full handshake, and a broken store
+  #       refuses it as broken. Bytes without the certificates, or with them cut short, changed, in
+  #       another format (format 1 included), miscounted, past the bounds or not certificates, take
+  #       a full handshake (or do not decode); under a list with no rule at all, a session without
+  #       them still resumes. A client with SSL_VERIFY_NONE and no callback resumes even a denied
+  #       chain, as its full handshake accepts one.
   base="$W/stores/$version-serial"
-  for s in "" -other -host -leaf -sha256 -sha1 -tbs-sha256; do
+  for s in "" -other -host -leaf -root -sha256 -sha1 -tbs-sha256 -y -empty -broken; do
     cp -R "$STORE" "$base$s"
     echo 'mavergreen-trust 2' > "$base$s/format"
   done
@@ -309,16 +329,21 @@ for version in 1.2 1.3; do
   echo 'mavergreen-trust 3' > "$base-host/format"
   echo "host elsewhere.test sha1 fedcba9876543210fedcba9876543210fedcba98" > "$base-host/deny"
   echo "sha256 $lhash" > "$base-leaf/deny"
+  echo "sha256 $rhash" > "$base-root/deny"
   echo "sha256 $ihash" > "$base-sha256/deny"
   echo "sha1 $ihash1" > "$base-sha1/deny"
   echo "tbs-sha256 $itbs" > "$base-tbs-sha256/deny"
+  echo "sha256 $yhash" > "$base-y/deny"
+  : > "$base-empty/deny"
+  echo 'mavergreen-trust 9' > "$base-broken/format"
   for mode in serial-client serial-client-unverified serial-client-node serial-client-node-unverified \
     serial-server serial-server-unverified; do
     serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
     ln -sfn "$base" "$W/ca-certs/var/trust/system/current"
     serial save || fail "TLS $version $mode: no session to save"
     serial resume || fail "TLS $version $mode: a session as bytes did not resume in a fresh process"
-    for phase in cache strip truncate flip version empty cut; do
+    for phase in cache strip truncate flip version format1 empty count-more count-less count-over \
+      garbage trail der-over cut; do
       serial "$phase" || fail "TLS $version $mode $phase: wrong outcome for a session as bytes"
     done
     ln -sfn "$base-other" "$W/ca-certs/var/trust/system/current"
@@ -331,8 +356,66 @@ for version in 1.2 1.3; do
       ln -sfn "$base-$key" "$W/ca-certs/var/trust/system/current"
       serial refuse || fail "TLS $version $mode: a session resumed with its intermediate denied by $key"
     done
-    echo "ok: TLS $version $mode: a session as bytes resumes only after its chain is re-checked"
+    ln -sfn "$base-broken" "$W/ca-certs/var/trust/system/current"
+    serial broken || fail "TLS $version $mode: a session as bytes was not refused under a broken store"
+    ln -sfn "$base-empty" "$W/ca-certs/var/trust/system/current"
+    serial strip-ok || fail "TLS $version $mode: a session without its certificates did not resume under a list with no rule"
+    echo "ok: TLS $version $mode: a session as bytes resumes only after its chain is rebuilt"
   done
+  mode=serial-client-none
+  serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
+  ln -sfn "$base" "$W/ca-certs/var/trust/system/current"
+  serial save || fail "TLS $version $mode: no session to save"
+  ln -sfn "$base-sha256" "$W/ca-certs/var/trust/system/current"
+  serial resume || fail "TLS $version $mode: a client that refuses nothing did not resume"
+  echo "ok: TLS $version $mode: a client with SSL_VERIFY_NONE and no callback resumes as upstream's"
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session resumes
+  #       only where a full handshake now would not refuse its chain as denied, client and server.
+  #       It is refused once the store completes the chain past a denied certificate: R reaching
+  #       the store by X509_STORE_add_cert (also under X509_V_FLAG_PARTIAL_CHAIN, and after the
+  #       session has resumed once), a CApath file or another SSL_CTX; a cross-certificate R' for
+  #       a complete chain's self-signed top, or I' for a verified chain's intermediate, issued by
+  #       a denied Y; or an anchor session (I trusted, or under X509_V_FLAG_PARTIAL_CHAIN) moved
+  #       to another SSL_CTX, or a fresh process, whose store holds R alone. After post-handshake
+  #       auth (TLS 1.3) the server's new ticket carries the client's chain. A complete chain, an
+  #       anchor, a partial anchor, ten certificates after the leaf, and a DANE-EE match (which
+  #       checks the leaf alone, as a full handshake does) still resume; eleven, or past 64 KB,
+  #       are not kept, and take a full handshake.
+  ln -sfn "$base-root" "$W/ca-certs/var/trust/system/current"
+  for side in client server; do
+    for route in add capath ctx add-flag twice anchor-ctx partial-anchor-ctx; do
+      "$W/tls" "$version" "chain-$side-$route" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side resumed after the store completed its chain past a denied root ($route)"
+    done
+  done
+  if [ "$version" = 1.3 ]; then
+    "$W/tls" "$version" chain-server-pha "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+      || fail "TLS $version a post-handshake-auth ticket did not carry the client's chain"
+  fi
+  for mode in serial-client-node-partial serial-server-partial serial-client-node-anchor serial-server-anchor \
+    serial-client-node-partial-anchor serial-server-partial-anchor; do
+    serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
+    serial save || fail "TLS $version $mode: no session to save"
+    serial refuse-root || fail "TLS $version $mode: a session resumed in a process whose store completes it past a denied root"
+  done
+  ln -sfn "$base-y" "$W/ca-certs/var/trust/system/current"
+  for side in client server; do
+    for route in cross verified; do
+      "$W/tls" "$version" "chain-$side-$route" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side resumed after the store gained a cross path to a denied root ($route)"
+    done
+  done
+  ln -sfn "$base-sha256" "$W/ca-certs/var/trust/system/current"
+  "$W/tls" "$version" chain-client-dane "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+    || fail "TLS $version a DANE-EE session did not resume as its full handshake verifies"
+  ln -sfn "$base" "$W/ca-certs/var/trust/system/current"
+  for side in client server; do
+    for control in complete anchor partial-anchor ten long big; do
+      "$W/tls" "$version" "chain-$side-$control" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side: wrong outcome for a $control chain"
+    done
+  done
+  echo "ok: TLS $version a session resumes only where its chain, rebuilt, denies nothing"
   ln -sfn "$STORE" "$W/ca-certs/var/trust/system/current"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback
   #       that lets every error pass (node's TLS client): refused at once, SSL_get_verify_result is
