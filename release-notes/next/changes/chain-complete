@@ -1,0 +1,1 @@
+A program that lets certificate errors pass no longer resumes a TLS session whose chain stopped short, once its store gains an issuer that ca-certs denies.

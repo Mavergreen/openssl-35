@@ -229,8 +229,8 @@ This reader also supports format 3 for hostname-specific denials.
   global deny list, unlike upstream, and node's own resumption tests failed (nodejs-24#38). Since
   0006 a deny aborts the handshake under any callback, so a session whose chain ca-certs checked,
   denying nothing, is as safe to resume. `check_mavergreen_deny` records that on the store context
-  (`mgt_clean`) when it finishes, over whatever chain was built, a partial one included: that is
-  safe, as a full handshake builds the same chain and stops at the same place. An internal error
+  (`mgt_clean`) when it finishes, over whatever chain was built. A partial chain counts only from
+  0009: a store that later gains its issuer lets a full handshake build past it. An internal error
   in the chain build (`build_chain` < 0) may stop it anywhere, so it clears `mgt_clean`.
   `ssl_cert.c` copies the flag to the connection (`mgt_chain_checked`) for a certificate chain
   when the connection's verify result `i` is success: `X509_verify_cert`'s, or an application
@@ -241,7 +241,11 @@ This reader also supports format 3 for hostname-specific denials.
   leaves `X509_V_OK`), a verification that failed, stopped before the check finished, or stopped
   on an internal error, or a broken store; a serialized session (a ticket included) resumes only
   through 0008, a new generation still refuses resumption until restart, and scoped rules
-  still require a full handshake. CONSUMER.md: "Resuming a TLS session is a verification".
+  still require a full handshake. A session that resumes keeps the verify result of its full
+  handshake, as upstream's does: an unverified session set on a connection with `SSL_VERIFY_PEER`
+  and no callback resumes, and `SSL_get_verify_result` reports the stored error, which that
+  connection must check (0002 and 0007 add no verification on resuming, only the deny list).
+  CONSUMER.md: "Resuming a TLS session is a verification".
   `tests/trust-consumer-test.sh` resumes an unverified session under a global deny that does not
   match it, client and server (`unverified`, `server-unverified`); refuses it after the deny list
   changed (`unverified-changed`, `server-unverified-changed`); resumes behind an application
@@ -288,4 +292,32 @@ This reader also supports format 3 for hostname-specific denials.
   not count as checked still takes a full handshake as bytes (`-import`, `-ticket`).
   `tests/session-tag-test.sh` fails if the upstream OpenSSL that `UPSTREAM_VERSION` names tags an
   `SSL_SESSION_ASN1` field at or above `[100]`.
+  **Upward:** none; the trust is ours.
+- **`0009-mavergreen-trust-chain-complete.patch`** (`ssl/`, `crypto/x509/`, every platform) counts a
+  chain as checked for 0007's marker, and so for 0008's identities, only when it is complete. An
+  unverified session's chain may stop short: the peer sends [L,I] and the store trusts nothing, so
+  the build ends at I. Once the store gains I's issuer X (`X509_STORE_add_cert`, a CApath file,
+  another `SSL_CTX`, or a fresh process), a full handshake builds [L,I,X] and refuses it when the
+  deny list names X, but 3.5.10-mavericks.21 resumed the session, measured at TLS 1.2 and 1.3,
+  client and server. `ossl_x509_mavergreen_chain_complete` calls a chain complete when its top is
+  self-issued (`X509_self_signed(top, 0)`, where `build_chain` stops by itself), or a trust anchor
+  from the store: `num_untrusted < n` (the chain's certificates from index `num_untrusted` up came
+  from the store), and either `X509_V_FLAG_PARTIAL_CHAIN` is set, so that any store certificate
+  is an anchor, or `X509_check_trust` trusts it for the context's trust setting, as ca-certs'
+  explicit anchors are. Under `X509_V_FLAG_PARTIAL_CHAIN`, then, a store anchor that is not
+  self-issued counts as complete. A store certificate that is no anchor does not, nor a top the
+  peer sent. 0002's condition is unchanged: a verify result of `X509_V_OK` counts as before. A
+  DANE-EE match leaves only the leaf in the chain, so beside an error let pass it now takes a full
+  handshake unless the leaf is self-issued.
+  Not closed: a chain completed at one anchor, where the store later gains a shorter path to
+  another that the deny list names (an alternate path); a fix there would record the chain's
+  top, a new session format (QUEUE 340). CONSUMER.md: "Resuming a TLS session is a verification".
+  `tests/trust-consumer-test.sh`, at TLS 1.2 and 1.3, client and server, refuses to resume a
+  partial chain once the store gains its denied issuer, by `X509_STORE_add_cert` (also under
+  `X509_V_FLAG_PARTIAL_CHAIN`, when I came from the peer), a CApath file or another `SSL_CTX`
+  (`chain-*-add`, `-add-flag`, `-capath`, `-ctx`), and as bytes in a fresh process whose store
+  holds it (`serial-client-node-partial`, `serial-server-partial`). A complete chain, an
+  explicitly trusted anchor and a store anchor under `X509_V_FLAG_PARTIAL_CHAIN` still resume
+  (`chain-*-complete`, `-anchor`, `-partial-anchor`). The `unverified` serialized cases now send
+  their root, so that their chains are complete.
   **Upward:** none; the trust is ours.

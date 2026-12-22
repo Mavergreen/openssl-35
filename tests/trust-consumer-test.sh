@@ -230,6 +230,7 @@ printf 'subjectAltName=DNS:allowed.test\n' > "$W/leaf.ext"
 cat "$W/leaf" "$W/inter" > "$W/chain"
 ihash="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 lhash="$("$C/bin/openssl" x509 -in "$W/leaf" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
+rhash="$("$C/bin/openssl" x509 -in "$W/root" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 ihash1="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha1 -r | cut -d' ' -f1)"
 "$C/bin/openssl" x509 -in "$W/inter" -outform DER -out "$W/inter.der" 2> "$W/log" || fail "cannot read the intermediate: $(cat "$W/log")"
 tbs="$("$C/bin/openssl" asn1parse -inform DER -in "$W/inter.der" 2> "$W/log" | sed -n 's/^ *4:d=1 *hl= *\([0-9]*\) *l= *\([0-9]*\) *cons: *SEQUENCE.*/\1 \2/p')"
@@ -300,7 +301,7 @@ for version in 1.2 1.3; do
   #       cut short, changed, empty or in a format 0008 does not know, take a full handshake, or do
   #       not decode.
   base="$W/stores/$version-serial"
-  for s in "" -other -host -leaf -sha256 -sha1 -tbs-sha256; do
+  for s in "" -other -host -leaf -root -sha256 -sha1 -tbs-sha256; do
     cp -R "$STORE" "$base$s"
     echo 'mavergreen-trust 2' > "$base$s/format"
   done
@@ -309,6 +310,7 @@ for version in 1.2 1.3; do
   echo 'mavergreen-trust 3' > "$base-host/format"
   echo "host elsewhere.test sha1 fedcba9876543210fedcba9876543210fedcba98" > "$base-host/deny"
   echo "sha256 $lhash" > "$base-leaf/deny"
+  echo "sha256 $rhash" > "$base-root/deny"
   echo "sha256 $ihash" > "$base-sha256/deny"
   echo "sha1 $ihash1" > "$base-sha1/deny"
   echo "tbs-sha256 $itbs" > "$base-tbs-sha256/deny"
@@ -333,6 +335,33 @@ for version in 1.2 1.3; do
     done
     echo "ok: TLS $version $mode: a session as bytes resumes only after its chain is re-checked"
   done
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a session counts as
+  #       checked beside an error the verifier let pass only when its chain was complete (0009): a
+  #       partial chain [L,I] does not resume once the store gains I's issuer, which the deny list
+  #       names, whether it arrives by X509_STORE_add_cert (also under X509_V_FLAG_PARTIAL_CHAIN,
+  #       when I came from the peer), a CApath file or another SSL_CTX's store, client and server, nor in a fresh process whose store holds it. A complete chain,
+  #       or one ending at a store anchor that is not self-signed (explicitly trusted, or under
+  #       X509_V_FLAG_PARTIAL_CHAIN), still resumes.
+  ln -sfn "$base-root" "$W/ca-certs/var/trust/system/current"
+  for side in client server; do
+    for route in add capath ctx add-flag; do
+      "$W/tls" "$version" "chain-$side-$route" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side resumed a partial chain after its denied issuer reached the store ($route)"
+    done
+  done
+  for mode in serial-client-node-partial serial-server-partial; do
+    serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
+    serial save || fail "TLS $version $mode: no session to save"
+    serial refuse-root || fail "TLS $version $mode: a partial chain resumed in a process whose store holds its denied issuer"
+  done
+  ln -sfn "$base" "$W/ca-certs/var/trust/system/current"
+  for side in client server; do
+    for control in complete anchor partial-anchor; do
+      "$W/tls" "$version" "chain-$side-$control" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side: a $control chain did not resume"
+    done
+  done
+  echo "ok: TLS $version a partial chain resumes only while the store cannot complete it"
   ln -sfn "$STORE" "$W/ca-certs/var/trust/system/current"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback
   #       that lets every error pass (node's TLS client): refused at once, SSL_get_verify_result is

@@ -1,0 +1,65 @@
+--- a/crypto/x509/x509_mavergreen_trust.c
++++ b/crypto/x509/x509_mavergreen_trust.c
+@@ -429,6 +429,35 @@
+ }
+ 
+ /*
++ * openssl-35 (0009): 1 if ctx's chain is complete, so that no store could give a full handshake a
++ * longer one; else 0, also with no chain. Complete means its top is either:
++ *  - a certificate build_chain stops at by itself: X509_self_signed(top, 0), its names self-issued,
++ *    its key identifiers matching and signing allowed, its signature not checked (build_chain does
++ *    not check it either); or
++ *  - a trust anchor from the store. The chain's certificates from index num_untrusted up came from
++ *    the store, so the top did when num_untrusted < n. It is an anchor when check_trust would trust
++ *    it: under X509_V_FLAG_PARTIAL_CHAIN any store certificate is, so a store anchor that is not
++ *    self-issued counts as complete; otherwise one X509_check_trust trusts for the context's trust
++ *    setting (an explicit trust setting, as ca-certs gives its anchors that are not self-signed).
++ * A store certificate that is neither is no anchor: a store that later gains its issuer lets a full
++ * handshake build past it, so its chain is partial.
++ */
++int ossl_x509_mavergreen_chain_complete(X509_STORE_CTX *ctx)
++{
++    int n = sk_X509_num(ctx->chain);
++    X509 *top;
++
++    if (n <= 0)
++        return 0;
++    top = sk_X509_value(ctx->chain, n - 1);
++    if (X509_self_signed(top, 0) > 0)
++        return 1;
++    return ctx->num_untrusted < n
++        && ((ctx->param->flags & X509_V_FLAG_PARTIAL_CHAIN) != 0
++            || X509_check_trust(top, ctx->param->trust, 0) == X509_TRUST_TRUSTED);
++}
++
++/*
+  * openssl-35 (0008): the identities a serialized session carries, of each certificate in the
+  * chain ca-certs checked. A format byte (OSSL_MGT_IDS_FORMAT), then per certificate its sha256, sha1
+  * and tbs-sha256 (OSSL_MGT_ID_LEN bytes: the keys a global rule matches, mgt_denied), then the
+--- a/include/crypto/x509.h
++++ b/include/crypto/x509.h
+@@ -415,6 +415,8 @@
+ int ossl_x509_mavergreen_session_ids(X509_STORE_CTX *ctx, X509 *leaf, unsigned char **out,
+     size_t *outlen);
+ int ossl_x509_mavergreen_session_ids_ok(const unsigned char *p, size_t len);
++/* openssl-35 (0009): the chain cannot grow, whatever the store gains */
++int ossl_x509_mavergreen_chain_complete(X509_STORE_CTX *ctx);
+ int ossl_x509_mavergreen_refusal_text(X509_STORE_CTX *ctx, char *buf, size_t len);
+ /* openssl-35: the words a refused resumption carries when a new generation changed ca-certs' policy */
+ # define OSSL_MGT_CHANGED_TEXT \
+--- a/ssl/ssl_cert.c
++++ b/ssl/ssl_cert.c
+@@ -529,9 +529,11 @@
+      * openssl-35: ca-certs' deny check ran over the chain X509_verify_cert built, on this store
+      * context, and denied nothing (mgt_clean). It lets a session resume beside a clean verify
+      * result: never set for a raw public key, an application verifier that ran no X509_verify_cert
+-     * here, or a verification that failed or stopped before the check finished.
++     * here, or a verification that failed or stopped before the check finished. 0009: nor for a
++     * partial chain, which a store that gains its issuer would let a full handshake extend.
+      */
+-    s->mgt_chain_checked = sk != NULL && i > 0 && ctx->mgt_clean && !ctx->mgt_denied;
++    s->mgt_chain_checked = sk != NULL && i > 0 && ctx->mgt_clean && !ctx->mgt_denied
++        && ossl_x509_mavergreen_chain_complete(ctx);
+     /* 0008: what ossl_x509_mavergreen_tls_check checked, for the session to keep if it counts */
+     if (sk != NULL && i > 0
+         && !ossl_x509_mavergreen_session_ids(ctx, x, &s->mgt_ids, &s->mgt_ids_len))
