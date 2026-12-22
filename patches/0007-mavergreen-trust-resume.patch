@@ -8,19 +8,21 @@
  #include <openssl/x509.h>
  #include <openssl/x509_vfy.h>
  #include "internal/common.h"
-@@ -50,6 +51,11 @@
+@@ -50,6 +51,13 @@
  static MGT_ANCHOR *mgt_anchors = NULL;
  static size_t mgt_n_anchors = 0;
  static OSSL_MGT_DENY mgt_deny;
 +/* openssl-35 (0007): the snapshot's directory, format and deny bytes, for resume_policy */
 +static char mgt_dir[PATH_MAX];
++/* openssl-35 (0007): the uid mgt_load chose mgt_dir for, so resume_policy asks the same question */
++static unsigned long mgt_uid;
 +static char *mgt_deny_bytes;
 +static size_t mgt_deny_len;
 +static int mgt_format;
  
  /*
   * openssl-35: the broken store's "<path>: <reason>", as mgt_say printed it, for a TLS refusal.
-@@ -202,6 +208,7 @@
+@@ -202,6 +210,7 @@
      mgt_anchors = NULL;
      mgt_n_anchors = 0;
      ossl_mgt_deny_free(&mgt_deny);
@@ -28,7 +30,17 @@
  }
  
  DEFINE_RUN_ONCE_STATIC(mgt_load)
-@@ -241,6 +248,11 @@
+@@ -213,7 +222,8 @@
+     int format = 0;
+ 
+     mgt_root(root, sizeof(root));
+-    switch (ossl_mgt_choose_dir(root, (unsigned long)getuid(), dir, sizeof(dir))) {
++    mgt_uid = (unsigned long)getuid();
++    switch (ossl_mgt_choose_dir(root, mgt_uid, dir, sizeof(dir))) {
+     case OSSL_MGT_ABSENT:
+ #if defined(__APPLE__) && !defined(OPENSSL_NO_STDIO)
+         fprintf(stderr, "openssl35: ca-certs is not installed (no %s/var/trust); using OpenSSL's default trust\n", root);
+@@ -241,6 +251,11 @@
          else
              switch (ossl_mgt_deny_parse(buf, len, format, &mgt_deny)) {
              case 1:
@@ -40,7 +52,7 @@
                  break;
              case 0:
                  why = "is malformed";
-@@ -400,6 +412,194 @@
+@@ -400,6 +415,200 @@
  }
  
  /*
@@ -48,42 +60,48 @@
 + * about the session is looked at. ssl_mgt_resume (ssl/ssl_cert.c) applies it.
 + *  - OSSL_MGT_RESUME_FULL: the store is broken, or the deny list holds a scoped rule (its match
 + *    depends on the names a full handshake checks): the session takes a full handshake.
-+ *  - OSSL_MGT_RESUME_CHANGED: a new generation changed the format or the deny list since this
-+ *    process read them. A full handshake would still use the process's snapshot, so the caller
-+ *    refuses the connection, naming a restart (OSSL_MGT_CHANGED_TEXT). A recompilation that
-+ *    changed neither is no change.
++ *  - OSSL_MGT_RESUME_CHANGED: ca-certs now reads present, for the uid the snapshot was chosen
++ *    for, with another format or deny list than this process read (or present where it read
++ *    absent). A full handshake would still use the process's snapshot, so the caller refuses the
++ *    connection, naming a restart (OSSL_MGT_CHANGED_TEXT). A recompilation that changed neither
++ *    is no change. A directory that now reads absent, broken or unreadable after a present load
++ *    (a process that chrooted, entered a sandbox or dropped its uid, as Postfix's smtp(8) does)
++ *    proves no change: that is OSSL_MGT_RESUME_FULL, never a refusal. After an absent load it is
++ *    OSSL_MGT_RESUME_OK, as the snapshot has nothing to deny.
 + *  - OSSL_MGT_RESUME_OK: ca-certs is absent, or its deny list holds no rule at all, so nothing can
 + *    be denied: the session resumes, as upstream's does.
 + *  - OSSL_MGT_RESUME_REBUILD: global rules only. The session resumes only if its chain, rebuilt
 + *    now from what the peer sent, denies nothing.
-+ * A broken store and scoped rules are decided before the no-rule fast path.
++ * A broken store and scoped rules are decided before the no-rule fast path. The uid is the one
++ * mgt_load used, so a process that dropped its uid asks about the same directory it read.
 + */
 +int ossl_x509_mavergreen_resume_policy(void)
 +{
-+    int state = ossl_x509_mavergreen_trust_state();
-+    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32];
++    int state = ossl_x509_mavergreen_trust_state(), same;
++    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX + 32], *buf = NULL;
++    size_t len;
 +
 +    if (state == OSSL_MGT_BROKEN)
 +        return OSSL_MGT_RESUME_FULL;
 +    mgt_root(root, sizeof(root));
-+    if (ossl_mgt_choose_dir(root, (unsigned long)getuid(), dir, sizeof(dir)) != state)
-+        return OSSL_MGT_RESUME_CHANGED;
++    if (ossl_mgt_choose_dir(root, mgt_uid, dir, sizeof(dir)) != OSSL_MGT_PRESENT)
++        return state == OSSL_MGT_ABSENT ? OSSL_MGT_RESUME_OK : OSSL_MGT_RESUME_FULL;
 +    if (state == OSSL_MGT_ABSENT)
-+        return OSSL_MGT_RESUME_OK;
++        return OSSL_MGT_RESUME_CHANGED;
 +    if (strcmp(dir, mgt_dir) != 0) {
-+        char *buf = NULL;
-+        size_t len;
-+        int same;
-+
++        /* a file that does not read proves no change: FULL; one that reads otherwise: CHANGED */
 +        BIO_snprintf(path, sizeof(path), "%s/format", dir);
-+        same = mgt_slurp(path, &buf, &len) && ossl_mgt_format(buf, len) == mgt_format;
++        if (!mgt_slurp(path, &buf, &len))
++            return OSSL_MGT_RESUME_FULL;
++        same = ossl_mgt_format(buf, len) == mgt_format;
 +        OPENSSL_free(buf);
 +        if (!same)
 +            return OSSL_MGT_RESUME_CHANGED;
 +        buf = NULL;
 +        BIO_snprintf(path, sizeof(path), "%s/deny", dir);
-+        same = mgt_slurp(path, &buf, &len) && len == mgt_deny_len
-+            && memcmp(buf, mgt_deny_bytes, len) == 0;
++        if (!mgt_slurp(path, &buf, &len))
++            return OSSL_MGT_RESUME_FULL;
++        same = len == mgt_deny_len && memcmp(buf, mgt_deny_bytes, len) == 0;
 +        OPENSSL_free(buf);
 +        if (!same)
 +            return OSSL_MGT_RESUME_CHANGED;
@@ -359,7 +377,28 @@
  } static_ASN1_SEQUENCE_END(SSL_SESSION_ASN1)
  
  IMPLEMENT_STATIC_ASN1_ENCODE_FUNCTIONS(SSL_SESSION_ASN1)
-@@ -129,6 +139,9 @@
+@@ -106,8 +116,20 @@
+         *dest = NULL;
+ }
+ 
++/*
++ * openssl-35 (0007): i2d_SSL_SESSION, with the certificates the peer sent after its leaf
++ * ([100], mgt_chain) when mgt is set and the session has them, and without them otherwise. With
++ * mgt set, a chain that does not encode (no SHA-256, out of memory) fails the whole encoding
++ * rather than leave the field out: a caller that sizes with one call and writes with another (a
++ * server's ticket) then sees the same length from both, or a failure.
++ */
+ int i2d_SSL_SESSION(const SSL_SESSION *in, unsigned char **pp)
+ {
++    return ossl_ssl_session_i2d(in, pp, 1);
++}
++
++int ossl_ssl_session_i2d(const SSL_SESSION *in, unsigned char **pp, int mgt)
++{
+ 
+     SSL_SESSION_ASN1 as;
+ 
+@@ -129,6 +151,9 @@
      ASN1_OCTET_STRING alpn_selected;
      ASN1_OCTET_STRING ticket_appdata;
      ASN1_OCTET_STRING peer_rpk;
@@ -369,17 +408,20 @@
  
      long l;
      int ret;
-@@ -217,8 +230,17 @@
+@@ -217,8 +242,20 @@
          ssl_session_oinit(&as.ticket_appdata, &ticket_appdata,
              in->ticket_appdata, in->ticket_appdata_len);
  
-+    /* 0007: a chain that does not encode (out of bounds, no peer, no SHA-256) is left out: no evidence */
-+    if (in->mgt_chain != NULL
-+        && ossl_x509_mavergreen_chain_encode(in->peer, in->mgt_chain, &mgt_chain_der,
-+            &mgt_chain_len))
++    as.mgt_chain = NULL;
++    if (mgt && in->mgt_chain != NULL) {
++        /* 0007: the chain, or no encoding at all (ossl_ssl_session_i2d) */
++        if (!ossl_x509_mavergreen_chain_encode(in->peer, in->mgt_chain, &mgt_chain_der,
++                &mgt_chain_len)) {
++            OPENSSL_free(peer_rpk.data);
++            return 0;
++        }
 +        ssl_session_oinit(&as.mgt_chain, &mgt_chain, mgt_chain_der, mgt_chain_len);
-+    else
-+        as.mgt_chain = NULL;
++    }
 +
      ret = i2d_SSL_SESSION_ASN1(&as, pp);
      OPENSSL_free(peer_rpk.data);
@@ -387,7 +429,7 @@
      return ret;
  }
  
-@@ -333,6 +355,9 @@
+@@ -333,6 +370,9 @@
      ssl_session_calculate_timeout(ret);
  
      X509_free(ret->peer);
@@ -397,14 +439,25 @@
      ret->peer = as->peer;
      as->peer = NULL;
  
-@@ -418,6 +443,11 @@
+@@ -418,6 +458,22 @@
          ret->ticket_appdata_len = 0;
      }
  
 +    /* 0007: anything but a whole format-2 chain reads as none: a full handshake under a global rule */
-+    if (as->mgt_chain != NULL && ret->peer != NULL)
++    if (as->mgt_chain != NULL && ret->peer != NULL) {
 +        ret->mgt_chain = ossl_x509_mavergreen_chain_decode(as->mgt_chain->data,
 +            (size_t)as->mgt_chain->length, libctx, propq);
++        /*
++         * 0007: i2d writes the chain again with SHA-256 from the peer's library context, which
++         * upstream's decode leaves as the default (a server's ticket is a decoded copy, and the
++         * default context can have no provider). The chain was read in libctx, so the peer
++         * joins it there; failing that, the session keeps no chain.
++         */
++        if (ret->mgt_chain != NULL && !ossl_x509_set0_libctx(ret->peer, libctx, propq)) {
++            OSSL_STACK_OF_X509_free(ret->mgt_chain);
++            ret->mgt_chain = NULL;
++        }
++    }
 +
      M_ASN1_free_of(as, SSL_SESSION_ASN1);
  
@@ -435,7 +488,7 @@
      int i = 0;
      X509_STORE *verify_store;
      X509_STORE_CTX *ctx = NULL;
-@@ -510,6 +522,13 @@
+@@ -510,6 +522,16 @@
          ctx->mgt_sni = mgt_sni;
      }
  
@@ -443,13 +496,16 @@
 +        X509_STORE_CTX_set_verify_cb(ctx, mgt_resume_cb);
 +        ctx->mgt_resume = 1;
 +        i = sk != NULL && X509_verify_cert(ctx) > 0 && ctx->mgt_clean;
++        /* a denial's words, for ssl_mgt_resume's caller; ssl_mgt_resume puts mgt_refusal back */
++        if (i || !ossl_x509_mavergreen_refusal_text(ctx, s->mgt_refusal, sizeof(s->mgt_refusal)))
++            s->mgt_refusal[0] = '\0';
 +        goto end;
 +    }
 +
      if (s->verify_callback)
          X509_STORE_CTX_set_verify_cb(ctx, s->verify_callback);
  
-@@ -527,6 +546,29 @@
+@@ -527,6 +549,29 @@
      s->verify_result = X509_STORE_CTX_get_error(ctx);
      if (!ossl_x509_mavergreen_refusal_text(ctx, s->mgt_refusal, sizeof(s->mgt_refusal)))
          s->mgt_refusal[0] = '\0';
@@ -479,7 +535,7 @@
      OSSL_STACK_OF_X509_free(s->verified_chain);
      s->verified_chain = NULL;
  
-@@ -560,7 +602,9 @@
+@@ -560,7 +605,9 @@
  int ssl_verify_rpk(SSL_CONNECTION *s, EVP_PKEY *rpk)
  {
      s->mgt_refusal[0] = '\0';
@@ -490,7 +546,7 @@
  }
  
  /*
-@@ -573,7 +617,71 @@
+@@ -573,7 +620,81 @@
  int ssl_verify_cert_chain(SSL_CONNECTION *s, STACK_OF(X509) *sk)
  {
      s->mgt_refusal[0] = '\0';
@@ -520,26 +576,32 @@
 + *    a denied certificate, an internal error, a session with no leaf or no sent chain (decoded
 + *    from bytes without them), or a DANE verification that ended before the check.
 + *  - rebuild is 0 for a client with SSL_VERIFY_NONE and no callback or verifier: its full
-+ *    handshake does not refuse a denied chain either (statem_clnt.c), so neither does this.
++ *    handshake does not refuse a denied chain either (statem_clnt.c), so its session resumes
++ *    whatever the policy, a changed generation included: nothing is asked of ca-certs.
 + * An application verifier (SSL_CTX_set_cert_verify_callback) that runs no X509_verify_cert gets
 + * the rebuild too, which is stricter than its full handshake: a denied chain takes a full
 + * handshake, which then accepts it.
 + * Nothing on s or sess changes: the session keeps its stored verify result, as upstream's does,
-+ * and s's DANE state is put back as it was. No error is left queued.
++ * and s's DANE state and mgt_refusal are put back as they were. No error is left queued. With why
++ * set, a rebuild that ca-certs denied leaves its refusal's words there (as a full handshake's
++ * would read), and anything else an empty string.
 + */
-+int ssl_mgt_resume(SSL_CONNECTION *s, SSL_SESSION *sess, int rebuild)
++int ssl_mgt_resume(SSL_CONNECTION *s, SSL_SESSION *sess, int rebuild, char *why, size_t whylen)
 +{
-+    int policy = ossl_x509_mavergreen_resume_policy(), i, n, clean;
++    char refusal[sizeof(s->mgt_refusal)];
++    int policy, i, n, clean;
 +    STACK_OF(X509) *sk;
 +    SSL_DANE *dane = &s->dane;
 +    X509 *mcert = dane->mcert;
 +    danetls_record *mtlsa = dane->mtlsa;
 +    int mdpth = dane->mdpth, pdpth = dane->pdpth;
 +
-+    if (policy != OSSL_MGT_RESUME_REBUILD)
-+        return policy;
++    if (why != NULL && whylen > 0)
++        why[0] = '\0';
 +    if (!rebuild)
 +        return 0;
++    if ((policy = ossl_x509_mavergreen_resume_policy()) != OSSL_MGT_RESUME_REBUILD)
++        return policy;
 +    if (sess->peer == NULL || sess->mgt_chain == NULL)
 +        return 1;
 +    n = sk_X509_num(sess->mgt_chain);
@@ -550,9 +612,13 @@
 +    for (i = 0; i < n; i++)
 +        sk_X509_push(sk, sk_X509_value(sess->mgt_chain, i));
 +    dane->mcert = NULL;
++    memcpy(refusal, s->mgt_refusal, sizeof(refusal));
 +    ERR_set_mark();
 +    clean = ssl_verify_internal(s, sk, NULL, 1);
 +    ERR_pop_to_mark();
++    if (why != NULL && whylen > 0)
++        OPENSSL_strlcpy(why, s->mgt_refusal, whylen);
++    memcpy(s->mgt_refusal, refusal, sizeof(refusal));
 +    X509_free(dane->mcert);
 +    dane->mcert = mcert;
 +    dane->mtlsa = mtlsa;
@@ -565,7 +631,15 @@
  static void set0_CA_list(STACK_OF(X509_NAME) **ca_list,
 --- a/ssl/ssl_lib.c
 +++ b/ssl/ssl_lib.c
-@@ -1512,6 +1512,7 @@
+@@ -12,6 +12,7 @@
+ #include "internal/e_os.h"
+ #include "internal/e_winsock.h"
+ #include "ssl_local.h"
++#include "crypto/x509.h" /* openssl-35 (0007): OSSL_MGT_CHANGED_TEXT */
+ 
+ #include <openssl/objects.h>
+ #include <openssl/x509v3.h>
+@@ -1512,6 +1513,7 @@
      OPENSSL_free(s->server_cert_type);
  
      OSSL_STACK_OF_X509_free(s->verified_chain);
@@ -573,6 +647,38 @@
  
      if (ssl->method != NULL)
          ssl->method->ssl_deinit(ssl);
+@@ -2710,6 +2712,31 @@
+             ERR_raise(ERR_LIB_SSL, ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED);
+             return 0;
+         }
++        /*
++         * openssl-35 (0007): the ClientHello offers this session only if ca-certs lets it resume
++         * (ssl_mgt_resume, from tls_construct_client_hello); otherwise it carries a new session,
++         * with no early data to send, which the early-data write below would meet as an internal
++         * error. So the same check runs first: a session that would not resume fails here, before
++         * anything is sent, with the words a full handshake's refusal would carry (or why it needs
++         * one), and the connection is as it was: SSL_connect still runs a full handshake. A session
++         * with only a raw public key has no chain to check, as there.
++         */
++        if (sc->session != NULL && SSL_SESSION_is_resumable(sc->session)
++            && !(sc->session->peer_rpk != NULL && sc->session->peer == NULL
++                && sc->session->peer_chain == NULL)) {
++            char why[sizeof(sc->mgt_refusal)];
++            int mgt = ssl_mgt_resume(sc, sc->session, sc->verify_mode != SSL_VERIFY_NONE
++                    || sc->verify_callback != NULL
++                    || SSL_CONNECTION_GET_CTX(sc)->app_verify_callback != NULL,
++                why, sizeof(why));
++
++            if (mgt != 0) {
++                ERR_raise_data(ERR_LIB_SSL, SSL_R_CERTIFICATE_VERIFY_FAILED, "%s",
++                    mgt < 0 ? OSSL_MGT_CHANGED_TEXT : why[0] != '\0' ? why
++                    : "ca-certs: this session needs a full handshake, which carries no early data");
++                return 0;
++            }
++        }
+         /* fall through */
+ 
+     case SSL_EARLY_DATA_CONNECT_RETRY:
 --- a/ssl/ssl_local.h
 +++ b/ssl/ssl_local.h
 @@ -512,6 +512,14 @@
@@ -599,11 +705,14 @@
      /*
       * What we put in certificate_authorities extension for TLS 1.3
       * (ClientHello and CertificateRequest) or just client cert requests for
-@@ -2593,6 +2603,7 @@
+@@ -2593,6 +2603,10 @@
  
  __owur int ssl_verify_cert_chain(SSL_CONNECTION *s, STACK_OF(X509) *sk);
  __owur int ssl_verify_rpk(SSL_CONNECTION *s, EVP_PKEY *rpk);
-+__owur int ssl_mgt_resume(SSL_CONNECTION *s, SSL_SESSION *sess, int rebuild);
++__owur int ssl_mgt_resume(SSL_CONNECTION *s, SSL_SESSION *sess, int rebuild, char *why,
++    size_t whylen);
++/* openssl-35 (0007): i2d_SSL_SESSION, with mgt_chain or without it (ssl_asn1.c) */
++int ossl_ssl_session_i2d(const SSL_SESSION *in, unsigned char **pp, int mgt);
  __owur int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags);
  __owur int ssl_cert_set_cert_store(CERT *c, X509_STORE *store, int chain,
      int ref);
@@ -637,21 +746,22 @@
      return dest;
  err:
      SSL_SESSION_free(dest);
-@@ -637,6 +644,27 @@
- 
-     /* Now ret is non-NULL and we own one of its reference counts. */
+@@ -689,6 +696,28 @@
+         goto err;
+     }
  
 +    /*
 +     * openssl-35 (0007): a session with a client certificate resumes only where a full handshake
 +     * would not refuse its chain (ssl_mgt_resume). Here for TLS 1.2's cache and tickets and for
-+     * TLS 1.3's PSK alike (ssl_get_prev_session parses the PSK extension above). This runs
-+     * before the servername callback (final_server_name, from tls_parse_all_extensions) and after
-+     * the client hello callback, so the rebuild uses the store of the SSL_CTX the connection has
-+     * then: one a servername callback switches to is not yet in place. The deny list is the
-+     * process's either way; only the anchors the chain is built to can differ.
++     * TLS 1.3's PSK alike (ssl_get_prev_session parses the PSK extension above), after every check
++     * that makes the session a cache miss (version, session ID context, timeout, extended master
++     * secret), so that no chain is rebuilt for a session that would not resume anyway, and before
++     * s->session takes it, as err frees it. This runs after the client hello callback and before
++     * the servername callback; final_server_name rebuilds again if that callback switches the
++     * SSL_CTX, whose store may build another chain.
 +     */
 +    if (ret->peer != NULL) {
-+        int mgt = ssl_mgt_resume(s, ret, 1);
++        int mgt = ssl_mgt_resume(s, ret, 1, NULL, 0);
 +
 +        if (mgt < 0) {
 +            SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
@@ -662,10 +772,10 @@
 +            goto err;
 +    }
 +
-     /* Check TLS version consistency */
-     if (ret->ssl_version != s->version)
-         goto err;
-@@ -871,6 +899,7 @@
+     if (!SSL_CONNECTION_IS_TLS13(s)) {
+         /* We already did this for TLS1.3 */
+         SSL_SESSION_free(s->session);
+@@ -871,6 +900,7 @@
  #endif
      OPENSSL_free(ss->ext.alpn_selected);
      OPENSSL_free(ss->ticket_appdata);
@@ -673,6 +783,58 @@
      CRYPTO_FREE_REF(&ss->references);
      OPENSSL_clear_free(ss, sizeof(*ss));
  }
+--- a/ssl/statem/extensions.c
++++ b/ssl/statem/extensions.c
+@@ -18,6 +18,7 @@
+ #include "internal/ssl_unwrap.h"
+ #include "../ssl_local.h"
+ #include "statem_local.h"
++#include "crypto/x509.h" /* openssl-35 (0007): OSSL_MGT_CHANGED_TEXT */
+ 
+ static int final_renegotiate(SSL_CONNECTION *s, unsigned int context, int sent);
+ static int init_server_name(SSL_CONNECTION *s, unsigned int context);
+@@ -956,6 +957,41 @@
+             s->session_ctx->ext.servername_arg);
+ 
+     /*
++     * openssl-35 (0007): ssl_get_prev_session rebuilt a resumed session's client chain with the
++     * store of the SSL_CTX the connection had then. A callback that switched the SSL_CTX brings
++     * another store, which may build another chain (one past the client's intermediate to a root
++     * ca-certs denies), and upstream resumes across that switch. So the chain is rebuilt again
++     * now, as the client's full handshake would be verified under the new SSL_CTX. One that is
++     * not clean is refused, with the words a full handshake's refusal would carry: the hit cannot
++     * become a full handshake here, because the ClientHello's extensions have been parsed for a
++     * resumption (the server keeps the client's signature algorithms and EC point formats only
++     * without a hit), and those parsed bytes are gone. A full handshake under the new SSL_CTX
++     * would refuse the chain the rebuild denied, the same certificates being sent. A changed
++     * generation refuses, as in ssl_get_prev_session.
++     */
++    if (s->server && s->hit && SSL_CONNECTION_GET_CTX(s) != sctx && s->session->peer != NULL) {
++        char why[sizeof(s->mgt_refusal)];
++        int mgt = ssl_mgt_resume(s, s->session, 1, why, sizeof(why));
++
++        if (mgt < 0) {
++            SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
++                "%s", OSSL_MGT_CHANGED_TEXT);
++            return 0;
++        }
++        if (mgt > 0) {
++            s->hit = 0;
++            s->verify_result = X509_V_ERR_CERT_REJECTED;
++            if (why[0] != '\0')
++                SSLfatal_data(s, ssl_x509err2alert(X509_V_ERR_CERT_REJECTED),
++                    SSL_R_CERTIFICATE_VERIFY_FAILED, "%s", why);
++            else
++                SSLfatal(s, ssl_x509err2alert(X509_V_ERR_CERT_REJECTED),
++                    SSL_R_CERTIFICATE_VERIFY_FAILED);
++            return 0;
++        }
++    }
++
++    /*
+      * For servers, propagate the SNI hostname from the temporary
+      * storage in the SSL to the persistent SSL_SESSION, now that we
+      * know we accepted it.
 --- a/ssl/statem/statem_clnt.c
 +++ b/ssl/statem/statem_clnt.c
 @@ -29,6 +29,7 @@
@@ -706,7 +868,7 @@
 +    if (sess != NULL && SSL_SESSION_is_resumable(sess)
 +        && !(sess->peer_rpk != NULL && sess->peer == NULL && sess->peer_chain == NULL)) {
 +        mgt = ssl_mgt_resume(s, sess, s->verify_mode != SSL_VERIFY_NONE
-+            || s->verify_callback != NULL || sctx->app_verify_callback != NULL);
++            || s->verify_callback != NULL || sctx->app_verify_callback != NULL, NULL, 0);
 +        if (mgt < 0) {
 +            SSLfatal_data(s, SSL_AD_CERTIFICATE_UNKNOWN, SSL_R_CERTIFICATE_VERIFY_FAILED,
 +                "%s", OSSL_MGT_CHANGED_TEXT);
@@ -752,3 +914,40 @@
  
      OSSL_STACK_OF_X509_free(s->session->peer_chain);
      s->session->peer_chain = sk;
+@@ -4031,7 +4042,7 @@
+     SSL_HMAC *hctx = NULL;
+     unsigned char *p, *encdata1, *encdata2, *macdata1, *macdata2;
+     const unsigned char *const_p;
+-    int len, slen_full, slen, lenfinal;
++    int len, slen_full, slen, lenfinal, mgt = 1;
+     SSL_SESSION *sess;
+     size_t hlen;
+     SSL_CTX *tctx = s->session_ctx;
+@@ -4044,7 +4055,17 @@
+     SSL_CTX *sctx = SSL_CONNECTION_GET_CTX(s);
+ 
+     /* get session encoding length */
+-    slen_full = i2d_SSL_SESSION(s->session, NULL);
++    slen_full = ossl_ssl_session_i2d(s->session, NULL, 1);
++    /*
++     * openssl-35 (0007): the certificates the client sent after its leaf (mgt_chain, at most
++     * 64 KB) can take a session past what a ticket carries, where upstream's fits. Such a ticket
++     * leaves them out, so this session alone resumes without them (a full handshake under a
++     * global deny rule); the decision is made once, here, for both encodings below.
++     */
++    if (slen_full > 0xFF00 && s->session->mgt_chain != NULL) {
++        mgt = 0;
++        slen_full = ossl_ssl_session_i2d(s->session, NULL, 0);
++    }
+     /*
+      * Some length values are 16 bits, so forget it if session is too
+      * long
+@@ -4071,7 +4092,7 @@
+     }
+ 
+     p = senc;
+-    if (!i2d_SSL_SESSION(s->session, &p)) {
++    if (!ossl_ssl_session_i2d(s->session, &p, mgt)) {
+         SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+         goto err;
+     }

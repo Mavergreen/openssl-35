@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -548,6 +549,41 @@ static int serial_resumes;
 static char serial_phase_buf[32];
 /* chain-client-dane: the leaf, as a DANE-EE(3) Cert(0) Full(0) TLSA record's data */
 static unsigned char *dane_tlsa;
+/* chain-server-sni*: the SSL_CTX the servername callback switches to, once set; the name sent */
+static SSL_CTX *sni_switch;
+static const char *sni_host;
+/* chain-server-cache*: the server's external session cache, of one session */
+static SSL_SESSION *ext_cached;
+
+static int sni_cb(SSL *ssl, int *al, void *arg)
+{
+    (void)al;
+    (void)arg;
+    if (sni_switch != NULL && SSL_set_SSL_CTX(ssl, sni_switch) == NULL)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static int ext_new(SSL *ssl, SSL_SESSION *sess)
+{
+    (void)ssl;
+    SSL_SESSION_free(ext_cached);
+    ext_cached = sess;
+    return 1;
+}
+
+static SSL_SESSION *ext_get(SSL *ssl, const unsigned char *id, int len, int *copy)
+{
+    const unsigned char *have;
+    unsigned int n = 0;
+
+    (void)ssl;
+    if (ext_cached == NULL || (have = SSL_SESSION_get_id(ext_cached, &n)) == NULL
+        || n != (unsigned int)len || memcmp(have, id, n) != 0)
+        return NULL;
+    *copy = 1;
+    return ext_cached;
+}
 static int dane_tlsa_len;
 static unsigned char *cache_der;
 static long cache_len;
@@ -793,6 +829,7 @@ static int serial_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session, 
     SSL_set_connect_state(c);
     SSL_set_accept_state(s);
     if ((*session != NULL && !SSL_set_session(c, *session))
+        || (sni_host != NULL && !SSL_set_tlsext_host_name(c, sni_host))
         || (dane_tlsa != NULL && (SSL_dane_enable(c, "allowed.test") <= 0
                 || SSL_dane_tlsa_add(c, 3, 0, 0, dane_tlsa, (size_t)dane_tlsa_len) <= 0)))
         goto end;
@@ -1007,6 +1044,28 @@ static int serial(SSL_CTX *client, SSL_CTX *server, char **argv)
  * (post-handshake auth) and issues a new ticket. That ticket resumes, the certificate with it, and
  * the ticket the resumption issued is tried once R has reached the store: a full handshake, which
  * asks for no certificate.
+ * Resumption routes, each run as add (R reaches the store; a refusal naming depth 2) and as a
+ * control without it that resumes (-resume): hrr (TLS 1.3, the server accepting only P-256, so a
+ * HelloRetryRequest), cache (server: an external cache, SSL_CTX_sess_set_get_cb, one session) and
+ * early (TLS 1.3: the client writes early data, which the server reads only where the session
+ * resumes; refused, none reaches it).
+ * sni (server): the servername callback switches to B, another SSL_CTX whose store holds R, after
+ * the session was found under the first, whose store builds [L,I]: the chain B builds is refused.
+ * sni-clean: B's store holds nothing, and the session resumes.
+ * near (server): the client sends [L,I,N] ($MGT_NEAR: N, with I, within OSSL_MGT_CHAIN_MAX_DER, but
+ * with the session past what a ticket carries, 0xFF00): the ticket is issued without the chain, so
+ * under a global rule its resumption is a full handshake; near-empty, under a list with no rule,
+ * resumes.
+ * moved and unreadable (client and server, under a list naming nothing in the chain): after the
+ * first handshake the ca-certs directory ($MGT_CA_ROOT) is renamed away (a chroot) or its var made
+ * unreadable (a uid drop); the session takes a full handshake, which succeeds on the snapshot, and
+ * is not refused. none-changed (client, SSL_VERIFY_NONE and no callback): $MGT_CURRENT is relinked
+ * to $MGT_NEXT, a new generation; the session resumes, as nothing is asked of ca-certs.
+ * next-unreadable (client): the same relink, to a generation whose deny file this process cannot
+ * read: that proves no change, so the session takes a full handshake on the snapshot, not a
+ * refusal. context-changed (server): the server's session ID context changes, then the same
+ * relink: the session is a cache miss for its context, checked before ca-certs is asked, so a
+ * full handshake follows, not a refusal. Each puts back what it changed.
  */
 static int chain_verifier(SSL_CTX *ctx, int on_server, const char *chain, const char *key,
     const unsigned char *keys)
@@ -1076,18 +1135,99 @@ static int pha_round(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session, in
     return ok;
 }
 
+/*
+ * One TLS 1.3 round with early data: the client offers SESSION and writes "early" before the
+ * handshake. EXPECT 1: the server reads those 5 bytes as early data, accepted, and the session
+ * resumes; -1: no early data reaches the server, and the connection is refused naming the denied
+ * root (depth 2): by the server's full handshake, when its own check declined the session, or by
+ * the client's SSL_write_early_data, before anything is sent, when the client's check declined it.
+ */
+static int early_pair(SSL_CTX *client, SSL_CTX *server, SSL_SESSION **session, int expect)
+{
+    BIO *a = NULL, *b = NULL;
+    SSL *c = SSL_new(client), *s = SSL_new(server);
+    int i, ok = 0, r, done = 0, failed = 0, werr = 0;
+    size_t n = 0, got = 0;
+    char buf[64], byte;
+
+    if (c == NULL || s == NULL || !BIO_new_bio_pair(&a, 262144, &b, 262144))
+        goto end;
+    SSL_set_bio(c, a, a);
+    SSL_set_bio(s, b, b);
+    SSL_set_connect_state(c);
+    SSL_set_accept_state(s);
+    if (!SSL_set_session(c, *session))
+        goto end;
+    r = SSL_write_early_data(c, "early", 5, &n);
+    /* a session the client's ca-certs check declines fails here, before anything is sent */
+    if (r != 1 && (werr = SSL_get_error(c, r)) != SSL_ERROR_WANT_READ)
+        failed = 1;
+    for (i = 0; i < 256 && !done && !failed; i++) {
+        r = SSL_read_early_data(s, buf, sizeof(buf), &n);
+        if (r == SSL_READ_EARLY_DATA_SUCCESS)
+            got += n;
+        else if (r == SSL_READ_EARLY_DATA_FINISH)
+            done = 1;
+        else if (SSL_get_error(s, 0) != SSL_ERROR_WANT_READ)
+            failed = 1;
+        if (!done && !failed && !step(c))
+            failed = 1;
+    }
+    for (i = 0; i < 256 && !failed && !(SSL_is_init_finished(c) && SSL_is_init_finished(s)); i++)
+        if (!step(c) || !step(s))
+            failed = 1;
+    if (failed || i == 256) {
+        ok = expect < 0 && got == 0 && names_refusal("denied by ca-certs: certificate at depth 2, sha256 ")
+            && !SSL_session_reused(c) && !SSL_session_reused(s);
+        goto end;
+    }
+    if (expect != 1 || got != 5 || SSL_get_early_data_status(s) != SSL_EARLY_DATA_ACCEPTED
+        || !SSL_session_reused(c) || !SSL_session_reused(s)
+        || SSL_write(s, "x", 1) != 1 || SSL_read(c, &byte, 1) != 1)
+        goto end;
+    SSL_SESSION_free(*session);
+    *session = SSL_get1_session(c);
+    SSL_shutdown(c);
+    SSL_shutdown(s);
+    ok = *session != NULL;
+ end:
+    if (!ok) {
+        fprintf(stderr, "%s: expected %d, early bytes %zu, failed %d (client write error %d), client "
+            "reused %d, server reused %d\n", mode, expect, got, failed, werr,
+            c ? SSL_session_reused(c) : -1, s ? SSL_session_reused(s) : -1);
+        ERR_print_errors_fp(stderr);
+    }
+    SSL_free(c);
+    SSL_free(s);
+    return ok;
+}
+
 static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
 {
     static const char *const known[] = {
         "add", "capath", "ctx", "add-flag", "twice", "cross", "verified", "anchor-ctx",
         "partial-anchor-ctx", "complete", "anchor", "partial-anchor", "ten", "long", "big", "dane",
-        "pha"
+        "pha", "moved", "unreadable", "none-changed", "sni", "sni-clean", "near", "near-empty", "hrr",
+        "hrr-resume", "cache", "cache-resume", "early", "early-resume", "next-unreadable",
+        "context-changed"
     };
     const char *chain = argv[3], *key = argv[4];
     int on_server = strncmp(mode, "chain-server-", 13) == 0;
     const char *c = mode + 13;
     int flag = strcmp(c, "add-flag") == 0, twice = strcmp(c, "twice") == 0;
-    int add = flag || twice || strcmp(c, "add") == 0, capath = strcmp(c, "capath") == 0;
+    int moved = strcmp(c, "moved") == 0, unreadable = strcmp(c, "unreadable") == 0;
+    int none_changed = strcmp(c, "none-changed") == 0, sni = strncmp(c, "sni", 3) == 0;
+    int near = strncmp(c, "near", 4) == 0, hrr = strncmp(c, "hrr", 3) == 0;
+    int cache = strncmp(c, "cache", 5) == 0, early = strncmp(c, "early", 5) == 0;
+    int resumes = strcmp(c, "sni-clean") == 0 || strcmp(c, "near-empty") == 0
+        || strcmp(c, "hrr-resume") == 0 || strcmp(c, "cache-resume") == 0
+        || strcmp(c, "early-resume") == 0 || none_changed;
+    int next_unreadable = strcmp(c, "next-unreadable") == 0;
+    int context_changed = strcmp(c, "context-changed") == 0;
+    int relink = none_changed || next_unreadable || context_changed;
+    int full = moved || unreadable || strcmp(c, "near") == 0 || next_unreadable || context_changed;
+    int add = flag || twice || strcmp(c, "add") == 0 || ((hrr || cache || early) && !resumes);
+    int capath = strcmp(c, "capath") == 0;
     int anchor_ctx = strcmp(c, "anchor-ctx") == 0 || strcmp(c, "partial-anchor-ctx") == 0;
     int other = strcmp(c, "ctx") == 0 || anchor_ctx;
     int cross = strcmp(c, "cross") == 0, verified = strcmp(c, "verified") == 0;
@@ -1100,7 +1240,10 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
         || strcmp(c, "partial-anchor") == 0 || strcmp(c, "ten") == 0;
     int ok = 0, i, hashed = 0, found = 0;
     X509 *root = read_pem(argv[5]), *inter = read_pem(argv[6]), *leaf = read_pem(chain);
-    X509 *xroot = NULL, *xcross = NULL, *bigx = NULL;
+    X509 *xroot = NULL, *xcross = NULL, *bigx = NULL, *nearx = NULL;
+    const char *ca_root = getenv("MGT_CA_ROOT"), *current = getenv("MGT_CURRENT");
+    char away[1024] = "", var[1024] = "", was[1024] = "";
+    ssize_t wlen = -1;
     SSL_CTX *v = on_server ? server : client, *peer = on_server ? client : server, *v2 = NULL;
     X509_STORE *store = X509_STORE_new(), *store2 = NULL;
     char dir[] = "/tmp/chain-capath.XXXXXX", path[64] = "";
@@ -1119,7 +1262,13 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
                 || (xcross = read_pem(getenv(cross ? "MGT_XCROSS" : "MGT_XINTER")
                          ? getenv(cross ? "MGT_XCROSS" : "MGT_XINTER") : "")) == NULL))
         || (big && (bigx = read_pem(getenv("MGT_BIG") ? getenv("MGT_BIG") : "")) == NULL)
-        || ((dane || strcmp(c, "pha") == 0) && on_server == dane))
+        || (near && (nearx = read_pem(getenv("MGT_NEAR") ? getenv("MGT_NEAR") : "")) == NULL)
+        || ((dane || strcmp(c, "pha") == 0) && on_server == dane)
+        || ((sni || near || cache || context_changed) && !on_server)
+        || ((none_changed || next_unreadable) && on_server)
+        || ((hrr || early || strcmp(c, "pha") == 0) && strcmp(version_arg, "1.3") != 0)
+        || ((moved || unreadable) && ca_root == NULL)
+        || (relink && (current == NULL || getenv("MGT_NEXT") == NULL)))
         goto end;
     SSL_CTX_set_cert_store(v, store);
     if (!chain_verifier(v, on_server, chain, key, keys)
@@ -1128,6 +1277,7 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
                 : !chain_verifier(server, 1, chain, key, keys))
         || ((strcmp(c, "complete") == 0 || cross || big) && !SSL_CTX_add1_chain_cert(peer, root))
         || (big && !SSL_CTX_add1_chain_cert(peer, bigx))
+        || (near && !SSL_CTX_add1_chain_cert(peer, nearx))
         || (anchor
             && (!X509_add1_trust_object(inter, OBJ_nid2obj(NID_anyExtendedKeyUsage))
                 || !X509_STORE_add_cert(store, inter)))
@@ -1154,6 +1304,32 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
             && pha_round(client, server, &session, 0, 0);
         goto end;
     }
+    if (none_changed)
+        SSL_CTX_set_verify(client, SSL_VERIFY_NONE, NULL);
+    if (hrr && !SSL_CTX_set1_groups_list(client, "X25519:P-256"))
+        goto end;
+    if (early) {
+        SSL_CTX_set_max_early_data(server, 16384);
+        SSL_CTX_set_options(server, SSL_OP_NO_ANTI_REPLAY);
+    }
+    if (cache) {
+        SSL_CTX_set_session_cache_mode(server, SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_INTERNAL);
+        SSL_CTX_sess_set_new_cb(server, ext_new);
+        SSL_CTX_sess_set_get_cb(server, ext_get);
+        SSL_CTX_set_num_tickets(server, 1);
+    }
+    if (sni) {
+        /* B: another SSL_CTX, whose store holds R (sni) or nothing (sni-clean) */
+        if ((v2 = SSL_CTX_new(TLS_server_method())) == NULL || (store2 = X509_STORE_new()) == NULL
+            || (strcmp(c, "sni") == 0 && !X509_STORE_add_cert(store2, root)))
+            goto end;
+        SSL_CTX_set_cert_store(v2, store2);
+        store2 = NULL;
+        if (!chain_verifier(v2, 1, chain, key, keys))
+            goto end;
+        SSL_CTX_set_tlsext_servername_callback(server, sni_cb);
+        sni_host = "allowed.test";
+    }
     if (dane) {
         unsigned char *der = NULL;
 
@@ -1162,7 +1338,7 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
         dane_tlsa = der;
     }
     /* server: its cache holds the session in this process, but where a ticket carries it elsewhere */
-    if (on_server && !other)
+    if (on_server && ((!other && !sni && !near && !early) || cache))
         SSL_CTX_set_options(server, SSL_OP_NO_TICKET);
     serial_phase = "first";
     if (!serial_pair(client, server, &session, 0))
@@ -1171,6 +1347,36 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
     if (twice && !serial_pair(client, server, &session, 1))
         goto end;
     if (add && !X509_STORE_add_cert(store, root))
+        goto end;
+    /* moved: the process's ca-certs path is gone (a chroot); unreadable: it reads EACCES (a uid drop) */
+    if (moved) {
+        BIO_snprintf(away, sizeof(away), "%s.away", ca_root);
+        if (rename(ca_root, away) != 0) {
+            away[0] = '\0';
+            goto end;
+        }
+    }
+    if (unreadable) {
+        BIO_snprintf(var, sizeof(var), "%s/var", ca_root);
+        if (chmod(var, 0) != 0) {
+            var[0] = '\0';
+            goto end;
+        }
+    }
+    /* relink: a new generation ($MGT_NEXT) replaces the one this process read */
+    if (context_changed
+        && !SSL_CTX_set_session_id_context(server, (const unsigned char *)"u", 1))
+        goto end;
+    if (relink) {
+        if ((wlen = readlink(current, was, sizeof(was) - 1)) <= 0)
+            goto end;
+        was[wlen] = '\0';
+        if (unlink(current) != 0 || symlink(getenv("MGT_NEXT"), current) != 0)
+            goto end;
+    }
+    if (sni)
+        sni_switch = v2;
+    if (hrr && !SSL_CTX_set1_groups_list(server, "P-256"))
         goto end;
     if ((cross || verified) && (!X509_STORE_add_cert(store, xcross) || !X509_STORE_add_cert(store, xroot)))
         goto end;
@@ -1193,10 +1399,22 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
         if (!chain_verifier(v2, on_server, chain, key, keys))
             goto end;
     }
-    serial_phase = control || dane ? "resume" : bound ? "full" : cross ? "refuse-3" : "refuse-root";
-    ok = serial_pair(other && !on_server ? v2 : client, other && on_server ? v2 : server, &session,
-        control || dane ? 1 : bound ? 0 : -1);
+    serial_phase = control || dane || resumes ? "resume" : bound || full ? "full"
+        : cross ? "refuse-3" : "refuse-root";
+    if (early)
+        ok = early_pair(client, server, &session, resumes ? 1 : -1);
+    else
+        ok = serial_pair(other && !on_server ? v2 : client, other && on_server ? v2 : server,
+            &session, control || dane || resumes ? 1 : bound || full ? 0 : -1);
  end:
+    if (away[0] != '\0' && rename(away, ca_root) != 0)
+        ok = 0;
+    if (var[0] != '\0' && chmod(var, 0755) != 0)
+        ok = 0;
+    if (wlen > 0 && (unlink(current) != 0 || symlink(was, current) != 0))
+        ok = 0;
+    sni_switch = NULL;
+    sni_host = NULL;
     if (path[0] != '\0')
         unlink(path);
     if (capath)
@@ -1212,6 +1430,7 @@ static int store_change(SSL_CTX *client, SSL_CTX *server, char **argv)
     X509_free(xroot);
     X509_free(xcross);
     X509_free(bigx);
+    X509_free(nearx);
     return ok;
 }
 

@@ -214,14 +214,21 @@ This reader also supports format 3 for hostname-specific denials.
 - **`0007-mavergreen-trust-resume.patch`** (`ssl/`, `crypto/x509/`, every platform) decides whether
   a TLS session may resume. CONSUMER.md: "Resuming a TLS session is a verification": a session
   resumes only where a full handshake now would not refuse its peer's chain as denied.
-  **Policy** (`ossl_x509_mavergreen_resume_policy`), decided before anything about the session is
-  read, in this order: a broken store needs a full handshake; a new generation that changed the
-  format or the deny file since the process read them refuses the connection, client or server,
-  with `ca-certs trust changed since this process read it: restart the program to use it` (a full
-  handshake would still use the process's snapshot; a recompilation that changed neither is no
-  change); with ca-certs absent the session resumes, as upstream's; any scoped rule needs a full
+  **Policy** (`ossl_x509_mavergreen_resume_policy`), asked only where a rebuild would be (below),
+  decided before anything about the session is read, in this order: a broken store needs a full
+  handshake; ca-certs is read again for the uid the snapshot was chosen for, and if it now reads
+  absent, broken or unreadable after a present load (a process that chrooted, entered a sandbox or
+  dropped its uid, as Postfix's smtp(8) does) nothing proves a change, so the session takes a full
+  handshake on the snapshot, never a refusal (after an absent load it resumes, as there is nothing
+  to deny); if it reads present with another format or deny file than the process read (or
+  present after an absent load), the connection is refused, client or server, with `ca-certs trust
+  changed since this process read it: restart the program to use it` (a full handshake would still
+  use the snapshot; a recompilation that changed neither is no change; a file that does not read is
+  no proof); with ca-certs absent the session resumes, as upstream's; any scoped rule needs a full
   handshake (its match depends on the names a full handshake checks); a deny list with no rule at
   all resumes, as upstream's; otherwise, with global rules only, the chain is rebuilt.
+  3.5.10-mavericks.21 refused every resumption in such a chrooted or uid-dropped process, whatever
+  its verify mode, until it restarted (measured).
   **Evidence:** a full handshake keeps, beside the peer, the certificates the peer sent after its
   leaf (`SSL_SESSION.mgt_chain`, in the order sent; `SSL_get_peer_cert_chain` holds the leaf on a
   client and not on a server, and this holds it on neither), at most 10 certificates and 64 KB of
@@ -246,20 +253,36 @@ This reader also supports format 3 for hostname-specific denials.
   **Who:** a client, building its ClientHello, for any session but a raw public key's, when its
   full handshake refuses a denied chain: `SSL_VERIFY_PEER`, or a verification callback or verifier
   (node's mode, `crypto_tls.cc`: `SSL_VERIFY_NONE` with a callback that lets every error pass). One
-  with `SSL_VERIFY_NONE` and neither resumes without a rebuild, as its full handshake accepts a
-  denied chain too. An application verifier (`SSL_CTX_set_cert_verify_callback`) that runs no
+  with `SSL_VERIFY_NONE` and neither asks nothing of ca-certs and resumes as upstream's, a new
+  generation included, as its full handshake accepts a denied chain too. A client that calls
+  `SSL_write_early_data` has the same check first: a session that would not resume fails there,
+  before anything is sent, with the refusal's words (the ClientHello would otherwise carry a new
+  session, with no early data, which upstream meets as an internal error), and `SSL_connect` can
+  still run a full handshake. An application verifier (`SSL_CTX_set_cert_verify_callback`) that runs no
   `X509_verify_cert` gets the rebuild anyway, which is stricter than its full handshake: a denied
   chain takes a full handshake, which then accepts it. A server, in `ssl_get_prev_session` (TLS
-  1.2's cache and tickets, TLS 1.3's PSK), for a session with a client certificate. That runs after
-  the client hello callback and before the servername callback, so the rebuild uses the store of
-  the `SSL_CTX` the connection has then: one a servername callback switches to is not yet in place.
-  The deny list is the process's either way; only the anchors the chain is built to can differ.
+  1.2's cache, external cache and tickets, TLS 1.3's PSK), for a session with a client
+  certificate, after the checks that make it a cache miss (version, session ID context, timeout,
+  extended master secret), so none of those is refused or rebuilt. That runs after the client hello
+  callback and before the servername callback. A servername callback that switches the `SSL_CTX`
+  brings another store, which may build the chain past a denied root, and upstream resumes across
+  the switch; so `final_server_name` rebuilds again under the new `SSL_CTX` and refuses a chain
+  that is not clean, with the words a full handshake's refusal would carry. It cannot turn the hit
+  into a full handshake there: the server keeps the client's signature algorithms and EC point
+  formats only for a new session, and by then they are parsed and gone. A full handshake under the
+  new `SSL_CTX` would refuse the same chain.
   **Serialized:** `[100] EXPLICIT OCTET STRING`, after upstream 3.5's `[0]` to `[20]`, format 2:
   the byte 2, the count, per certificate a 3-byte big-endian length and its DER, then the SHA-256
   of all that, fetched from the library context the session's certificates were made in (the
   global default may have no SHA-256: upstream's `80-test_ssl_old`). A chain that does not encode
-  is left out. `d2i_SSL_SESSION` reads it only beside a
-  peer, and anything else as no certificates, never as an error: another format (format 1, the
+  fails `i2d_SSL_SESSION` rather than be left out, so the two calls a caller sizes and writes with
+  agree. A server's ticket whose session would pass what a ticket carries (0xFF00 bytes; the chain
+  may be 64 KB) is written without the chain, decided once for both encodings, so that session
+  alone resumes without evidence (a full handshake under a global rule) where upstream's ticket
+  fits. `d2i_SSL_SESSION` reads it only beside a
+  peer, which then takes the library context and property query the chain was read in (upstream
+  leaves a decoded peer in the default, so a server's ticket, encoded again from a decoded copy,
+  failed under upstream's `80-test_ssl_new` client-auth tests), and anything else as no certificates, never as an error: another format (format 1, the
   digests 3.5.10-mavericks.21 wrote, included), a wrong checksum, a count over 10, a length
   past the bytes or past 64 KB in all, a certificate `d2i_X509` refuses or that does not fill its
   length, or bytes left over. No evidence under a global rule is one full handshake. A decoder
@@ -301,7 +324,18 @@ This reader also supports format 3 for hostname-specific denials.
   certificates, or 64 KB, take a full handshake; a DANE-EE client resumes under a list naming the
   intermediate, as its full handshake checks the leaf alone; and a TLS 1.3 server's ticket after
   post-handshake auth resumes with that client's certificate, and the next one takes a full
-  handshake once the denied root is in the store. Upstream's TLS tests (`make test`, on-mavericks) pass on 10.9 under ca-certs'
+  handshake once the denied root is in the store. Each route a resumption takes is checked:
+  through a HelloRetryRequest (TLS 1.3) and a server's external cache (`SSL_CTX_sess_set_get_cb`),
+  each refused and resumed; with early data (TLS 1.3), which reaches a server only where the
+  session resumes, the client's own check failing `SSL_write_early_data` before anything is sent;
+  and a servername callback switching to an `SSL_CTX` whose store reaches the denied root is
+  refused, one whose store does not resumes, at TLS 1.2 and 1.3. A process whose ca-certs path is
+  moved away or made unreadable after its first load, client and server, and one whose new
+  generation's format or deny file it cannot read, take full handshakes and are not refused; a client with
+  `SSL_VERIFY_NONE` and no callback resumes after a new generation; a server's session out of its
+  session ID context after a new generation is a cache miss, not a refusal; and a client chain
+  that takes its session past 0xFF00 gets a ticket without it, a full handshake under a global
+  rule and a resumption under a list with none. Upstream's TLS tests (`make test`, on-mavericks) pass on 10.9 under ca-certs'
   real deny list. `tests/session-tag-test.sh` fails if the upstream OpenSSL that `UPSTREAM_VERSION`
   names tags an `SSL_SESSION_ASN1` field at or above `[100]`.
   **History:** 3.5.10-mavericks.15 to .21 decided this by other rules: the cached leaf alone, a

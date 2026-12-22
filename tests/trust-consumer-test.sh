@@ -241,7 +241,17 @@ cat "$W/leaf" "$W/inter" > "$W/chain"
   && "$C/bin/openssl" x509 -req -in "$W/bcsr" -key "$W/bkey" -days 1 -extfile "$W/big.ext" -out "$W/big"; } \
   > "$W/log" 2>&1 || fail "cannot generate the big certificate: $(cat "$W/log")"
 [ "$("$C/bin/openssl" x509 -in "$W/big" -outform DER | wc -c)" -gt 65536 ] || fail "the big certificate is not past 64 KB"
-export MGT_XROOT="$W/xroot" MGT_XCROSS="$W/xcross" MGT_XINTER="$W/xinter" MGT_BIG="$W/big"
+{ printf 'subjectAltName=@alt\n[alt]\n'; i=1; while [ $i -le 2110 ]; do echo "DNS.$i=name$i.big-certificate.test"; i=$((i + 1)); done; } > "$W/near.ext"
+{ "$C/bin/openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=near -keyout "$W/nkey" \
+    -out "$W/ncsr" \
+  && "$C/bin/openssl" x509 -req -in "$W/ncsr" -key "$W/nkey" -days 1 -extfile "$W/near.ext" -out "$W/near"; } \
+  > "$W/log" 2>&1 || fail "cannot generate the near certificate: $(cat "$W/log")"
+der_size() { "$C/bin/openssl" x509 -in "$1" -outform DER | wc -c; }
+nl=$(der_size "$W/leaf"); ni=$(der_size "$W/inter"); nn=$(der_size "$W/near")
+[ $((ni + nn)) -le 65536 ] && [ $((nl + ni + nn)) -gt 65280 ] \
+  || fail "the near certificate ($nn bytes) is not within 64 KB with I, and past 0xFF00 with L and I"
+export MGT_XROOT="$W/xroot" MGT_XCROSS="$W/xcross" MGT_XINTER="$W/xinter" MGT_BIG="$W/big" MGT_NEAR="$W/near"
+export MGT_CA_ROOT="$W/ca-certs"
 ihash="$("$C/bin/openssl" x509 -in "$W/inter" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 lhash="$("$C/bin/openssl" x509 -in "$W/leaf" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
 rhash="$("$C/bin/openssl" x509 -in "$W/root" -outform DER | "$C/bin/openssl" dgst -sha256 -r | cut -d' ' -f1)"
@@ -392,6 +402,20 @@ for version in 1.2 1.3; do
     "$W/tls" "$version" chain-server-pha "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
       || fail "TLS $version a post-handshake-auth ticket did not carry the client's chain"
   fi
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- every route a
+  #       resumption takes is checked: through a HelloRetryRequest and with early data (TLS 1.3),
+  #       through a server's external cache, and after a servername callback switches the server
+  #       to an SSL_CTX whose store completes the chain past a denied root (refused, at TLS 1.2 and
+  #       1.3); early data never reaches a server whose session was declined, on either side.
+  for side in client server; do
+    routes="cache cache-resume"; [ $side = client ] && routes=""
+    [ "$version" = 1.3 ] && routes="$routes hrr hrr-resume early early-resume"
+    [ $side = server ] && routes="$routes sni sni-clean"
+    for route in $routes; do
+      "$W/tls" "$version" "chain-$side-$route" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side: wrong outcome for a resumption by $route"
+    done
+  done
   for mode in serial-client-node-partial serial-server-partial serial-client-node-anchor serial-server-anchor \
     serial-client-node-partial-anchor serial-server-partial-anchor; do
     serial() { "$W/tls" "$version" "$mode" "$W/chain" "$W/lkey" "$W/root" "$W/session" "$@"; }
@@ -415,6 +439,44 @@ for version in 1.2 1.3; do
         || fail "TLS $version $side: wrong outcome for a $control chain"
     done
   done
+  # spec: ca-certs CONSUMER.md, "Resuming a TLS session is a verification" -- a process that can
+  #       no longer read ca-certs after its first load (a chroot moves the path away; a uid drop
+  #       makes it unreadable) takes full handshakes on its snapshot and is never refused; a client
+  #       with SSL_VERIFY_NONE and no callback resumes after a new generation, as nothing is asked
+  #       of ca-certs; a session too big for a ticket is ticketed without its chain.
+  for side in client server; do
+    for case in moved unreadable; do
+      if [ $case = unreadable ] && [ "$(id -u)" = 0 ]; then
+        echo "trust-consumer-test: TLS $version $side unreadable: not run as root, which reads anything"
+        continue
+      fi
+      "$W/tls" "$version" "chain-$side-$case" "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version $side: a process whose ca-certs became $case was refused, not given a full handshake"
+    done
+  done
+  export MGT_CURRENT="$W/ca-certs/var/trust/system/current" MGT_NEXT="$base-sha256"
+  "$W/tls" "$version" chain-client-none-changed "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+    || fail "TLS $version a client that asks nothing of ca-certs did not resume after a new generation"
+  export MGT_NEXT="$base-other"
+  "$W/tls" "$version" chain-server-context-changed "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+    || fail "TLS $version a session out of its context was refused for a new generation, not missed"
+  if [ "$(id -u)" = 0 ]; then
+    echo "trust-consumer-test: TLS $version next-unreadable: not run as root, which reads anything"
+  else
+    for locked in format deny; do
+      rm -rf "$base-locked"; cp -R "$base-other" "$base-locked"; chmod 000 "$base-locked/$locked"
+      export MGT_NEXT="$base-locked"
+      "$W/tls" "$version" chain-client-next-unreadable "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+        || fail "TLS $version a generation whose $locked this process cannot read was refused, not given a full handshake"
+      chmod 644 "$base-locked/$locked"
+    done
+  fi
+  unset MGT_CURRENT MGT_NEXT
+  "$W/tls" "$version" chain-server-near "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+    || fail "TLS $version a session too big for a ticket with its chain failed, or resumed under a global rule"
+  ln -sfn "$base-empty" "$W/ca-certs/var/trust/system/current"
+  "$W/tls" "$version" chain-server-near-empty "$W/chain" "$W/lkey" "$W/root" "$W/inter" \
+    || fail "TLS $version a ticket without its chain did not resume under a list with no rule"
   echo "ok: TLS $version a session resumes only where its chain, rebuilt, denies nothing"
   ln -sfn "$STORE" "$W/ca-certs/var/trust/system/current"
   # spec: ca-certs CONSUMER.md rule 5 ("Denied is the last word") -- 041-denied-leaf under a callback

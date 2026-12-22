@@ -1,0 +1,1 @@
+A program that chroots or drops privileges after its first TLS connection, as Postfix does, gets a full handshake where each resumed session was refused.

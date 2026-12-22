@@ -24,6 +24,7 @@ That holds for a session saved as bytes and handed back too (`i2d_SSL_SESSION`, 
 A client that verifies nothing (`SSL_VERIFY_NONE` and no callback) resumes as upstream's does, as its full handshake accepts a denied chain too.
 A session saved without its peer's certificates (by an earlier openssl35) or with them damaged takes a full handshake under any deny rule, as does every session under a host-scoped rule or a broken store.
 If ca-certs' deny list has changed since the program started, resuming fails until the program restarts.
+A program that can no longer read ca-certs after it started (it chrooted, or dropped privileges) takes full handshakes instead.
 OpenSSL builds that don't know the field, openssl35 3.5.10-mavericks.20 and earlier included, can't decode such a session: `d2i_SSL_SESSION` returns NULL, and node then does a full handshake.
 
 Updates replace `etc/ssl/openssl.cnf`, so don't edit it.
