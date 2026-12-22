@@ -256,7 +256,9 @@ This reader also supports format 3 for hostname-specific denials.
   The deny list is the process's either way; only the anchors the chain is built to can differ.
   **Serialized:** `[100] EXPLICIT OCTET STRING`, after upstream 3.5's `[0]` to `[20]`, format 2:
   the byte 2, the count, per certificate a 3-byte big-endian length and its DER, then the SHA-256
-  of all that. A chain that does not encode is left out. `d2i_SSL_SESSION` reads it only beside a
+  of all that, fetched from the library context the session's certificates were made in (the
+  global default may have no SHA-256: upstream's `80-test_ssl_old`). A chain that does not encode
+  is left out. `d2i_SSL_SESSION` reads it only beside a
   peer, and anything else as no certificates, never as an error: another format (format 1, the
   digests 3.5.10-mavericks.21 wrote, included), a wrong checksum, a count over 10, a length
   past the bytes or past 64 KB in all, a certificate `d2i_X509` refuses or that does not fill its

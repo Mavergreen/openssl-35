@@ -40,7 +40,7 @@
                  break;
              case 0:
                  why = "is malformed";
-@@ -400,6 +412,180 @@
+@@ -400,6 +412,194 @@
  }
  
  /*
@@ -121,24 +121,30 @@
 +/*
 + * openssl-35 (0007): sk as a session serializes it (format 2): the format byte, the number of
 + * certificates, then per certificate a 3-byte big-endian length and its DER, then the SHA-256 of
-+ * everything before it. 1 with *out allocated, else 0 (sk out of bounds, or out of memory).
++ * everything before it. SHA-256 is fetched from leaf's library context, the one the session's
++ * certificates were made in: the global default context may have no provider for it (a program
++ * whose TLS runs in a context of its own). 1 with *out allocated, else 0 (sk out of bounds, no
++ * SHA-256, or out of memory), with the error queue as it found it.
 + */
-+int ossl_x509_mavergreen_chain_encode(const STACK_OF(X509) *sk, unsigned char **out,
-+    size_t *outlen)
++int ossl_x509_mavergreen_chain_encode(const X509 *leaf, const STACK_OF(X509) *sk,
++    unsigned char **out, size_t *outlen)
 +{
 +    int i, n, len;
 +    size_t total = 2 + SHA256_DIGEST_LENGTH;
-+    unsigned char *buf, *p, *q;
++    unsigned char *buf = NULL, *p, *q;
++    EVP_MD *sha256 = NULL;
 +
 +    *out = NULL;
 +    *outlen = 0;
-+    if (!ossl_x509_mavergreen_chain_fits(sk, 0))
++    if (leaf == NULL || !ossl_x509_mavergreen_chain_fits(sk, 0))
 +        return 0;
++    ERR_set_mark();
 +    n = sk_X509_num(sk);
 +    for (i = 0; i < n; i++)
 +        total += 3 + (size_t)i2d_X509(sk_X509_value(sk, i), NULL);
-+    if ((buf = OPENSSL_malloc(total)) == NULL)
-+        return 0;
++    if ((sha256 = EVP_MD_fetch(leaf->libctx, "SHA256", leaf->propq)) == NULL
++        || (buf = OPENSSL_malloc(total)) == NULL)
++        goto err;
 +    p = buf;
 +    *p++ = OSSL_MGT_CHAIN_FORMAT;
 +    *p++ = (unsigned char)n;
@@ -152,13 +158,17 @@
 +        p = q;
 +    }
 +    if ((size_t)(p - buf) + SHA256_DIGEST_LENGTH != total
-+        || !EVP_Digest(buf, (size_t)(p - buf), p, NULL, EVP_sha256(), NULL))
++        || !EVP_Digest(buf, (size_t)(p - buf), p, NULL, sha256, NULL))
 +        goto err;
++    EVP_MD_free(sha256);
++    ERR_clear_last_mark();
 +    *out = buf;
 +    *outlen = total;
 +    return 1;
 + err:
++    EVP_MD_free(sha256);
 +    OPENSSL_free(buf);
++    ERR_pop_to_mark();
 +    return 0;
 +}
 +
@@ -167,8 +177,8 @@
 + * format (format 1, the digests 3.5.10-mavericks.21 kept, included), a checksum that does
 + * not match, a count past OSSL_MGT_CHAIN_MAX, a length past the buffer or OSSL_MGT_CHAIN_MAX_DER in
 + * all, a certificate d2i_X509 refuses or that does not fill its length, or bytes left over. NULL
-+ * means no evidence: such a session takes a full handshake under a global rule. Leaves the error
-+ * queue as it found it.
++ * means no evidence: such a session takes a full handshake under a global rule. SHA-256 and the
++ * certificates come from libctx and propq, the session's. Leaves the error queue as it found it.
 + */
 +STACK_OF(X509) *ossl_x509_mavergreen_chain_decode(const unsigned char *p, size_t len,
 +    OSSL_LIB_CTX *libctx, const char *propq)
@@ -176,6 +186,7 @@
 +    unsigned char md[SHA256_DIGEST_LENGTH];
 +    const unsigned char *end, *q, *der;
 +    STACK_OF(X509) *sk = NULL;
++    EVP_MD *sha256 = NULL;
 +    size_t total = 0, l;
 +    X509 *x;
 +    int i, n;
@@ -185,7 +196,8 @@
 +        return NULL;
 +    ERR_set_mark();
 +    end = p + len - SHA256_DIGEST_LENGTH;
-+    if (!EVP_Digest(p, (size_t)(end - p), md, NULL, EVP_sha256(), NULL)
++    if ((sha256 = EVP_MD_fetch(libctx, "SHA256", propq)) == NULL
++        || !EVP_Digest(p, (size_t)(end - p), md, NULL, sha256, NULL)
 +        || CRYPTO_memcmp(md, end, sizeof(md)) != 0
 +        || (sk = sk_X509_new_null()) == NULL)
 +        goto err;
@@ -209,9 +221,11 @@
 +    }
 +    if (q != end)
 +        goto err;
++    EVP_MD_free(sha256);
 +    ERR_clear_last_mark();
 +    return sk;
 + err:
++    EVP_MD_free(sha256);
 +    OSSL_STACK_OF_X509_free(sk);
 +    ERR_pop_to_mark();
 +    return NULL;
@@ -303,7 +317,7 @@
 +# define OSSL_MGT_CHAIN_MAX 10
 +# define OSSL_MGT_CHAIN_MAX_DER 65536
 +int ossl_x509_mavergreen_chain_fits(const STACK_OF(X509) *sk, int first);
-+int ossl_x509_mavergreen_chain_encode(const STACK_OF(X509) *sk, unsigned char **out,
++int ossl_x509_mavergreen_chain_encode(const X509 *leaf, const STACK_OF(X509) *sk, unsigned char **out,
 +    size_t *outlen);
 +STACK_OF(X509) *ossl_x509_mavergreen_chain_decode(const unsigned char *p, size_t len,
 +    OSSL_LIB_CTX *libctx, const char *propq);
@@ -355,13 +369,14 @@
  
      long l;
      int ret;
-@@ -217,8 +230,16 @@
+@@ -217,8 +230,17 @@
          ssl_session_oinit(&as.ticket_appdata, &ticket_appdata,
              in->ticket_appdata, in->ticket_appdata_len);
  
-+    /* 0007: a chain that does not encode (out of bounds, out of memory) is left out: no evidence */
++    /* 0007: a chain that does not encode (out of bounds, no peer, no SHA-256) is left out: no evidence */
 +    if (in->mgt_chain != NULL
-+        && ossl_x509_mavergreen_chain_encode(in->mgt_chain, &mgt_chain_der, &mgt_chain_len))
++        && ossl_x509_mavergreen_chain_encode(in->peer, in->mgt_chain, &mgt_chain_der,
++            &mgt_chain_len))
 +        ssl_session_oinit(&as.mgt_chain, &mgt_chain, mgt_chain_der, mgt_chain_len);
 +    else
 +        as.mgt_chain = NULL;
@@ -372,7 +387,7 @@
      return ret;
  }
  
-@@ -333,6 +354,9 @@
+@@ -333,6 +355,9 @@
      ssl_session_calculate_timeout(ret);
  
      X509_free(ret->peer);
@@ -382,7 +397,7 @@
      ret->peer = as->peer;
      as->peer = NULL;
  
-@@ -418,6 +442,11 @@
+@@ -418,6 +443,11 @@
          ret->ticket_appdata_len = 0;
      }
  
